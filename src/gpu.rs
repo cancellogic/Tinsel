@@ -1,0 +1,653 @@
+// gpu — one screen's connection to its graphics adapter: the surface, the two
+// pipelines (everything, and the aurora's lighten stretch), 4x multisampling
+// where the adapter allows it, and what to do when a frame is refused. On
+// wgpu 30 since session 3 (WGPU_30_PLAN.md); its refusal paths were drilled
+// under Xvfb (TINSEL_SURFACE_DRILL, debug assertions on).
+
+use crate::draw::{GpuVertex, VertexBuffers};
+use crate::pulp::AdapterKind;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use wgpu::util::DeviceExt;
+use winit::window::Window;
+
+const MSAA: u32 = 4;      // samples per pixel, where the adapter allows: small puppets and thin strings would crawl without it
+const REST_MIN: f32 = 1.0; // seconds a screen rests after its display stops taking frames...
+/// How long a covered (occluded) window rests before looking again (s): short, as it can be uncovered any moment.
+const HIDDEN_REST: f32 = 0.25;
+/// Debug builds' surface drill: a faked fetch result this often (frames).
+const DRILL_EVERY: u64 = 90;
+const REST_MAX: f32 = 8.0; // ...doubling up to this while it stays asleep
+/// The night sky's top: what an empty frame shows (linear rgb; the mirror clears to it too).
+pub(crate) const CLEAR_RGB: [f32; 3] = crate::scene::SKY_TOP;
+const CLEAR: wgpu::Color = wgpu::Color { r: CLEAR_RGB[0] as f64, g: CLEAR_RGB[1] as f64, b: CLEAR_RGB[2] as f64, a: 1.0 };
+
+/// Why a frame didn't reach its screen.
+pub enum Refusal {
+    Asleep { rest: f32 }, // the display isn't taking frames: the screen rests this long
+    Hidden { rest: f32 }, // the window is occluded (minimized, covered): it rests this long, not doubling
+    Rebuilt(String),      // the surface was outdated, lost or failed, and was rebuilt
+}
+
+impl Refusal {
+    /// The screens log's name for it (refusals are counted by name).
+    pub fn why(&self) -> String {
+        match self {
+            Refusal::Asleep { .. } => "Timeout (display asleep)".to_string(),
+            Refusal::Hidden { .. } => "Occluded (window hidden)".to_string(),
+            Refusal::Rebuilt(w) => w.clone(),
+        }
+    }
+}
+
+// roadmap (the fragment shader): `pattern` is a code: its low byte names the
+// pattern, the next byte a width (0..255 as a share; 0 means a half), the
+// next a direction. Pattern 0 is flat colour, returned at once. Otherwise uv
+// counts repeats and the pattern decides how much of `alt` shows:
+//   1 stripes: bands of the given width, across u (dir 0), across v (dir 1)
+//     or diagonally (dir 2: a twill);
+//   2 gingham: half-width bands across u and v averaged (ground, half, full);
+//   3 dots: a disc of radius 0.28 in each cell;
+//   4 zigzag (a trim): a line of the given thickness zigzagging along u,
+//     between v 0.25 and 0.75;
+//   5 diamonds (a trim): a chain of diamonds along u, centred in v.
+// Edges are softened over one pixel (fwidth of uv). Finer than about two
+// pixels a repeat, a pattern only shimmers, so it eases to its average
+// coverage. fwidth is taken first, before any branch: derivatives need every
+// pixel of the quad to run it. Mirrored in mirror.rs: keep them in step.
+// Then the look (paper or shine: draw.rs's roadmap and `shine`, whose sums
+// `shine` here repeats: glitter on the land's snow), from the
+// pattern code's top byte (the face), uv (its anchor), and the `look`
+// uniform (mode, clock, aspect, strength).
+const SHADER: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) @interpolate(flat) alt: u32,
+    @location(2) uv: vec2<f32>,
+    @location(3) @interpolate(flat) pattern: u32,
+    @location(4) clip: vec2<f32>,
+};
+
+struct Look { mode: f32, time: f32, aspect: f32, strength: f32, bright: f32, p0: f32, p1: f32, p2: f32 };
+@group(0) @binding(0) var<uniform> look: Look;
+
+fn pcg(v: u32) -> u32 {
+    let s = v * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+fn lattice(x: i32, y: i32) -> f32 { return f32(pcg(bitcast<u32>(x) + bitcast<u32>(y) * 0x9E3779B9u)) / 4294967295.0; }
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let s = f * f * (3.0 - 2.0 * f);
+    let ix = i32(i.x);
+    let iy = i32(i.y);
+    let top = mix(lattice(ix, iy), lattice(ix + 1, iy), s.x);
+    let bot = mix(lattice(ix, iy + 1), lattice(ix + 1, iy + 1), s.x);
+    return mix(top, bot, s.y);
+}
+fn cap_to(o: vec3<f32>, m: f32) -> vec3<f32> {
+    let top = max(o.x, max(o.y, o.z));
+    if (top > m) { return o * (m / top); }
+    return o;
+}
+
+fn flakes(q: vec2<f32>) -> vec2<f32> {
+    let n = 0.65 * vnoise(q) + 0.35 * vnoise(2.3 * q + vec2<f32>(5.1, 1.7));
+    let w = vec2<f32>(q.x + 0.5 * (n - 0.5), q.y + 0.5 * (vnoise(vec2<f32>(q.y + 3.3, q.x - 1.9)) - 0.5));
+    let r = lattice(i32(floor(w.x)), i32(floor(w.y)));
+    let fw = fract(w);
+    let edge = min(min(fw.x, 1.0 - fw.x), min(fw.y, 1.0 - fw.y));
+    return vec2<f32>(r, 1.0 - smoothstep(0.0, 0.06, edge));
+}
+
+// draw::frost, in step
+fn frost(uv: vec2<f32>, pat: u32) -> vec2<f32> {
+    let p = uv - 1024.0 * round(uv / 1024.0);
+    let wc = f32((pat >> 8u) & 255u) * 2.0;
+    let hc = f32((pat >> 16u) & 255u) * 2.0;
+    let up = min(max(p.y, 0.0) / max(hc, 1.0), 1.0);
+    let outw = min(abs(p.x) / max(wc * (1.0 - up), 1.0), 1.0);
+    let edge = pow(clamp((outw - 0.55) / 0.4, 0.0, 1.0), 1.5);
+    let hem = exp(-up / 0.07);
+    let cover = min(max(edge, hem) * 1.15, 1.0);
+    let clump = 0.6 * vnoise(uv / 16.0) + 0.4 * vnoise(uv / 8.0 + vec2<f32>(5.3, 2.9));
+    let thr = 0.25 + 0.5 * clump;
+    let i = floor(uv);
+    let f = uv - i;
+    let ix = i32(i.x);
+    let iy = i32(i.y);
+    var s: vec4<f32>;
+    let c = array<vec2<i32>, 4>(vec2<i32>(0, 0), vec2<i32>(1, 0), vec2<i32>(0, 1), vec2<i32>(1, 1));
+    for (var k = 0; k < 4; k++) {
+        let a = ix + c[k].x;
+        let b = iy + c[k].y;
+        var v = 0.0;
+        if (lattice(a, b) < thr) { v = 0.55 + 0.45 * lattice(a + 911, b + 353); }
+        s[k] = v;
+    }
+    let top = mix(s.x, s.y, f.x);
+    let bot = mix(s.z, s.w, f.x);
+    let g = mix(top, bot, f.y);
+    let k = clamp(g * (0.25 + 1.1 * cover) - 0.1 * (1.0 - cover), 0.0, 1.0) * 0.85;
+    let mean = clamp(0.39 * (0.25 + 1.1 * cover) - 0.1 * (1.0 - cover), 0.0, 1.0) * 0.85;
+    return vec2<f32>(k, mean);
+}
+
+// draw::rays, in step (RAY_DEPTH 0.7; RAY_HEM 6 x RAY_UP 0.08 = 0.48)
+fn rays(uv: vec2<f32>) -> vec2<f32> {
+    let n = 0.65 * vnoise(uv) + 0.35 * vnoise(uv * 2.3 + vec2<f32>(7.1, 3.7));
+    let lit = smoothstep(0.30, 0.70, n);
+    let depth = 0.7 * (0.3 + 0.7 * smoothstep(0.0, 0.48, uv.y));
+    return vec2<f32>(depth * (1.0 - lit), depth * 0.5);
+}
+
+fn shine(c: vec4<f32>, in: VsOut) -> vec4<f32> {
+    let f = in.pattern >> 24u;
+    if (f != 255u || look.mode < 0.5 || look.strength <= 0.0 || (in.uv.x == 0.0 && in.uv.y == 0.0)) { return c; }
+    let o = glitter(c, in.uv * vec2<f32>(11.0, 26.0), in.clip, vec4<f32>(0.9, 0.2, 0.10, 0.22));  // draw::GLITTER
+    return vec4<f32>(max(mix(c.rgb, o.rgb, look.strength), vec3<f32>(0.0)), c.a);
+}
+
+fn glitter(c: vec4<f32>, q: vec2<f32>, clip: vec2<f32>, k: vec4<f32>) -> vec4<f32> {
+    let fl = flakes(q);
+    let facet = pow(0.5 + 0.5 * cos(6.2831853 * fl.x + 2.2 * clip.x + 0.15 * look.time), 3.0);
+    let glint = pow(facet, 12.0);
+    let base = cap_to(c.rgb * (k.x + k.y * facet) * vec3<f32>(0.96, 0.99, 1.04) * (1.0 - 0.03 * fl.y), 0.61);
+    let tick = i32(floor(look.time * 5.0));
+    let cell = floor(q);
+    var spark = 0.0;
+    if (lattice(i32(cell.x) + 7919 * tick, i32(cell.y)) > 0.997) { spark = k.w; }
+    let lift = k.z * glint + spark;
+    return vec4<f32>(cap_to(base + lift * vec3<f32>(0.94, 0.98, 1.0), 0.85), c.a);
+}
+
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>, @location(1) color: vec4<f32>, @location(2) alt: u32,
+           @location(3) uv: vec2<f32>, @location(4) pattern: u32) -> VsOut {
+    var o: VsOut;
+    o.pos = vec4<f32>(pos, 0.0, 1.0);   // positions already in clip space
+    o.color = color;
+    o.alt = alt;
+    o.uv = uv;
+    o.pattern = pattern;
+    o.clip = pos;
+    return o;
+}
+
+fn band(x: f32, w: f32, px: f32) -> f32 {
+    let d = abs(fract(x) - 0.5);
+    return 1.0 - smoothstep(0.5 * w - px, 0.5 * w + px, d);
+}
+
+// draw::grade, in step: the bulb's last word on a colour, by the role in the pattern's bits 5..=7
+fn grade(c: vec4<f32>, pat: u32) -> vec4<f32> {
+    let r = (pat >> 5u) & 7u;
+    let top = max(c.r, max(c.g, c.b));
+    if (look.bright <= 0.0 || r == 0u) { return c; }
+    if (r == 1u) { // the sky: per channel (a max blend grades the same before or after)
+        let g = min(pow(max(c.rgb, vec3<f32>(0.0)) / 0.61, vec3<f32>(1.8)), vec3<f32>(1.0));
+        return vec4<f32>(mix(c.rgb, g, min(look.bright, 1.0)), c.a);
+    }
+    var rgb = c.rgb;
+    if (r == 5u) { // an animal: its colour fuller first (draw::SATURATE, 1.6)
+        let grey = (rgb.r + rgb.g + rgb.b) / 3.0;
+        rgb = max(vec3<f32>(grey) + (rgb - vec3<f32>(grey)) * (1.0 + 0.6 * min(look.bright, 1.0)), vec3<f32>(0.0));
+    }
+    let top2 = max(rgb.r, max(rgb.g, rgb.b));
+    if (top2 <= 1e-6) { return vec4<f32>(rgb, c.a); }
+    let t = top2 / 0.61;
+    var to = t / 0.9;
+    if (r == 2u) { to = 0.88 * pow(t, 1.5); } else if (r == 3u) { to = 1.12 * pow(t, 0.8) * smoothstep(0.0, 0.3, t); } else if (r == 5u) { to = pow(t, 1.3) * smoothstep(0.0, 0.3, t); }
+    let k = 1.0 + (min(to, 1.0) / top2 - 1.0) * min(look.bright, 1.0);
+    return vec4<f32>(rgb * k, c.a);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> { return grade(paint(in), in.pattern); }
+
+// the aurora's stretch (draw::mark_lighten), with the lighten (max) blend: its colour times its alpha
+@fragment
+fn fs_lighten(in: VsOut) -> @location(0) vec4<f32> {
+    // graded as it lands (its colour times its alpha), so the max against the sky compares like with like
+    let c = paint(in);
+    return grade(vec4<f32>(c.rgb * clamp(c.a, 0.0, 1.0), c.a), in.pattern);
+}
+
+fn paint(in: VsOut) -> vec4<f32> {
+    let px = max(fwidth(in.uv), vec2<f32>(1e-5, 1e-5));
+    let id = in.pattern & 31u; // bits 5..=7: the bulb's role (grade)
+    if (id == 0u) {
+        return shine(in.color, in);
+    }
+    var w = f32((in.pattern >> 8u) & 255u) / 255.0;
+    if (w <= 0.0) { w = 0.5; }
+    let dir = (in.pattern >> 16u) & 255u;
+    let e = max(px.x, px.y);
+    var k = 0.0;
+    var mean = w;
+    var fade = vec2<f32>(0.25, 0.6);
+    switch id {
+        case 1u: {
+            if (dir == 1u) { k = band(in.uv.y, w, px.y); }
+            else if (dir == 2u) { k = band(in.uv.x + in.uv.y, w, px.x + px.y); }
+            else { k = band(in.uv.x, w, px.x); }
+        }
+        case 2u: { k = 0.5 * (band(in.uv.x, 0.5, px.x) + band(in.uv.y, 0.5, px.y)); mean = 0.5; }
+        case 3u: {
+            let r = 0.28;
+            k = 1.0 - smoothstep(r - e, r + e, length(fract(in.uv) - vec2<f32>(0.5, 0.5)));
+            mean = 3.14159265 * r * r;
+        }
+        case 4u: {
+            let tri = abs(fract(in.uv.x) - 0.5) * 2.0;
+            let d = abs(in.uv.y - (0.25 + 0.5 * tri));
+            let t = 0.25 * w;
+            k = 1.0 - smoothstep(t - e, t + e, d);
+            mean = 2.0 * t;
+        }
+        case 5u: {
+            let q = abs(fract(in.uv.x) - 0.5) + abs(in.uv.y - 0.5);
+            let r = 0.2 + 0.3 * w;
+            k = 1.0 - smoothstep(r - e, r + e, q);
+            mean = 2.0 * r * r;
+        }
+        case 6u: { let fr = frost(in.uv, in.pattern); k = fr.x; mean = fr.y; fade = vec2<f32>(0.7, 1.4); } // draw::FROST_FADE
+        case 7u: { let r = rays(in.uv); k = r.x; mean = r.y; fade = vec2<f32>(0.7, 1.4); } // draw::RAY_FADE
+        default: { mean = 0.0; }
+    }
+    let fine = smoothstep(fade.x, fade.y, e);
+    return shine(mix(in.color, unpack4x8unorm(in.alt), mix(k, mean, fine)), in);
+}
+"#;
+
+/// A failed step on the way to a GPU, written down with wgpu's own reason (it was all one vague line once).
+fn said<T, E: std::fmt::Display>(r: Result<T, E>, step: &str) -> Option<T> {
+    r.map_err(|e| crate::crashlog::note(&format!("{step}: {e}"))).ok()
+}
+
+fn adapter_name(a: &wgpu::Adapter) -> String { let i = a.get_info(); format!("{} via {:?}", i.name, i.backend) }
+
+pub struct Gpu {
+    lost: Arc<std::sync::atomic::AtomicBool>, // set on device loss or an uncaptured error: exit quietly
+    adapter_kind: AdapterKind,
+    adapter_line: String,
+    pub rest: f32,               // seconds this screen is resting (0: awake)
+    rest_until: Option<Instant>,
+    instance: wgpu::Instance,         // kept to recreate a lost surface (wgpu 30)
+    window: Arc<Window>,              // the surface's window, likewise
+    surface: wgpu::Surface<'static>,
+    drill: Option<(String, u64, u64)>, // debug builds: TINSEL_SURFACE_DRILL=what[:every] fakes a fetch result (render)
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pub config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    lighten: wgpu::RenderPipeline, // the aurora's stretch: the lighten blend
+    look_buf: wgpu::Buffer,           // the shader's `look`: mode, clock, aspect (draw::shine)
+    look_group: wgpu::BindGroup,
+    /// The look to draw the next frame in: [mode (draw::look), clock (s), aspect, strength].
+    pub look: [f32; 8],
+    samples: u32,                     // MSAA, or 1 where the adapter can't
+    msaa: Option<wgpu::TextureView>, // the multisampled target, resolved into the frame (None at 1 sample)
+}
+
+/// The multisampled colour target for a surface this size (None without multisampling).
+fn msaa_target(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, samples: u32) -> Option<wgpu::TextureView> {
+    if samples <= 1 { return None; }
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("msaa"),
+        size: wgpu::Extent3d { width: config.width.max(1), height: config.height.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format: config.format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    Some(tex.create_view(&Default::default()))
+}
+
+impl Gpu {
+    // roadmap: every step that can fail (no adapter on a VM or remote session, a
+    // device refused) returns None instead of panicking, so the program can leave
+    // quietly. Once running, device loss and uncaptured errors set `lost` rather
+    // than panicking (wgpu's default handler panics); the next frame exits.
+    pub async fn new(window: Arc<Window>) -> Option<Self> {
+        let size = window.inner_size();
+        // wgpu 30 (session 3): the instance takes the window's display handle (needed for EGL on Wayland), and reads
+        // WGPU_BACKEND and kin from the environment (handy for trying gl against vulkan on the Pi)
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(window.clone())));
+        let surface = said(instance.create_surface(window.clone()), "no surface for the window")?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::default(),
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false, // an anti-fingerprinting measure for untrusted content: not us
+            })
+            .await;
+        let adapter = said(adapter, "no graphics adapter that can draw to this window")?;
+        let device = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("device"),
+                required_features: wgpu::Features::empty(),
+                // the modest limits Tinsel needs (it draws flat triangles), raised to the screen sizes this GPU can do:
+                // the desktop defaults ask more than the Pi 5's V3D offers, and the device was refused (user, session 3)
+                required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                ..Default::default()
+            })
+            .await;
+        let (device, queue) = said(device, &format!("the graphics adapter ({}) refused a device", adapter_name(&adapter)))?;
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).or_else(|| caps.formats.first().copied())?;
+        let alpha_mode = caps.alpha_modes.first().copied()?;
+        // (wgpu 30, as 25: Adapter::get_texture_format_features, TextureFormatFeatureFlags::sample_count_supported)
+        let samples = if adapter.get_texture_format_features(format).flags.sample_count_supported(MSAA) { MSAA } else { 1 };
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            // Mailbox where there is one: tear-free like vsync, but a present never waits on the compositor. Under
+            // Wayland, plain vsync (FIFO) blocks for as long as a window is covered: one hidden screen froze every
+            // screen (the Pi 5, session 3). Our own frame cap sets the pace either way.
+            present_mode: if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) { wgpu::PresentMode::Mailbox } else { wgpu::PresentMode::AutoVsync },
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: vec![],
+            // sRGB, as ever: never an HDR space (the 0.61 and 0.85 caps assume sRGB output)
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        surface.configure(&device, &config);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        // the look: one small uniform for the fragment shader, rewritten each frame
+        let look_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("look"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let look_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("look layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let look_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("look group"),
+            layout: &look_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: look_buf.as_entire_binding() }],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("layout"),
+            bind_group_layouts: &[Some(&look_layout)],
+            immediate_size: 0,
+        });
+        // pos, color, alt, uv, pattern: offsets 0, 8, 24, 28, 36 (40 bytes; a test holds GpuVertex to it)
+        const ATTRS: [wgpu::VertexAttribute; 5] =
+            wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4, 2 => Uint32, 3 => Float32x2, 4 => Uint32];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &ATTRS,
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // the aurora's pipeline: the same, but the lighten blend (draw::mark_lighten)
+        let max = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max };
+        let lighten = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lighten"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<GpuVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &ATTRS })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_lighten"),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState { color: max, alpha: max }), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // Neither callback may panic. (wgpu 27 on: the error callback is an Arc, Send + Sync: it only sets a flag.)
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = lost.clone();
+        // (the first of either is written to the crash log: a screen saver that stops by itself should say why)
+        device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| {
+            if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) { crate::crashlog::note(&format!("graphics error, exiting: {err}")); }
+        }));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            let was = flag.swap(true, std::sync::atomic::Ordering::Relaxed);
+            // Destroyed is our own doing (closing down), not a trouble
+            if !was && reason != wgpu::DeviceLostReason::Destroyed { crate::crashlog::note(&format!("graphics device lost ({reason:?}), exiting: {message}")); }
+        });
+
+        let info = adapter.get_info();
+        let adapter_line = format!("{} ({:?}, {:?}, driver {} {})", info.name, info.backend, info.device_type, info.driver, info.driver_info);
+        let adapter_kind = match info.device_type {
+            wgpu::DeviceType::Cpu => AdapterKind::Software,
+            wgpu::DeviceType::IntegratedGpu => AdapterKind::Integrated,
+            wgpu::DeviceType::DiscreteGpu => AdapterKind::Discrete,
+            _ => AdapterKind::Other,
+        };
+        let msaa = msaa_target(&device, &config, samples);
+        let drill = if cfg!(debug_assertions) {
+            std::env::var("TINSEL_SURFACE_DRILL").ok().map(|d| match d.split_once(':') {
+                Some((what, every)) => (what.to_string(), every.parse().unwrap_or(DRILL_EVERY).max(2), 0),
+                None => (d, DRILL_EVERY, 0),
+            })
+        } else { None };
+        Some(Self { lost, adapter_kind, adapter_line, rest: 0.0, rest_until: None, instance, window: window.clone(), surface, drill, device, queue, config, pipeline, lighten, look_buf, look_group, look: [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], samples, msaa })
+    }
+
+    /// Where a first run starts on the safety net's ladder, for this machine's graphics.
+    pub fn first_rung(&self) -> usize { crate::pulp::first_rung(self.adapter_kind) }
+
+    pub fn is_lost(&self) -> bool { self.lost.load(std::sync::atomic::Ordering::Relaxed) }
+
+    /// Configure the surface afresh (and the MSAA target to match).
+    fn reconfigure(&mut self) {
+        self.surface.configure(&self.device, &self.config);
+        self.msaa = msaa_target(&self.device, &self.config, self.samples);
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        if w > 0 && h > 0 {
+            self.config.width = w;
+            self.config.height = h;
+            self.surface.configure(&self.device, &self.config);
+            self.msaa = msaa_target(&self.device, &self.config, self.samples);
+        }
+    }
+
+    pub fn aspect(&self) -> f32 { self.config.width as f32 / self.config.height as f32 }
+
+    /// One line for the screens log: adapter, surface size, format, present mode, samples.
+    pub fn describe(&self) -> String {
+        format!("gpu: {}; surface {}x{} {:?} {:?}, {}x MSAA", self.adapter_line, self.config.width, self.config.height, self.config.format, self.config.present_mode, self.samples)
+    }
+
+    /// True while this screen is resting: its display stopped taking frames.
+    pub fn resting(&self) -> bool { self.rest_until.is_some_and(|t| Instant::now() < t) }
+
+    // roadmap: draw and present one frame, or say why not (wgpu 30's
+    // CurrentSurfaceTexture, session 3; the wgpu 25 rules kept where they
+    // still fit):
+    //   Success: draw it.
+    //   Suboptimal: draw it and present it (it is a frame), then reconfigure
+    //     the surface and the MSAA target; still Ok, as it was shown.
+    //   Timeout: the display isn't taking frames: leave the surface alone and
+    //     rest REST_MIN, doubling to REST_MAX (Asleep).
+    //   Occluded (new): the window is minimized or covered (on a Mac, PULP's
+    //     window over the saver, perhaps): rest HIDDEN_REST, never doubling,
+    //     as it can come back any moment (Hidden). (Was REST_MIN, 1 s: the
+    //     user saw "no motion for a second when switching windows".)
+    //   Outdated: reconfigure (Rebuilt).
+    //   Lost: wgpu 30 says recreate the surface from the instance, then
+    //     configure; if that fails, the device is gone: set `lost`, and the
+    //     next frame exits quietly (Rebuilt).
+    //   Validation: our error callback has already set `lost` (Rebuilt).
+    // With multisampling, the frame is drawn into the multisampled target and
+    // resolved into the surface's texture (the samples need not be kept). In
+    // debug builds TINSEL_SURFACE_DRILL=suboptimal|timeout|occluded|outdated|
+    // lost[:every] fakes that result every DRILL_EVERY (or `every`) frames, to
+    // exercise the paths.
+    pub fn render(&mut self, geo: &VertexBuffers<GpuVertex, u32>) -> Result<(), Refusal> {
+        let mut fetched = self.surface.get_current_texture();
+        if let Some((what, every, n)) = &mut self.drill {
+            *n += 1;
+            if *n % *every == 0 {
+                let real = match fetched { wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t), _ => None };
+                fetched = match what.as_str() {
+                    "suboptimal" => match real { Some(t) => wgpu::CurrentSurfaceTexture::Suboptimal(t), None => wgpu::CurrentSurfaceTexture::Outdated },
+                    "timeout" => wgpu::CurrentSurfaceTexture::Timeout,
+                    "occluded" => wgpu::CurrentSurfaceTexture::Occluded,
+                    "outdated" => wgpu::CurrentSurfaceTexture::Outdated,
+                    _ => wgpu::CurrentSurfaceTexture::Lost,
+                };
+            }
+        }
+        let (frame, suboptimal) = match fetched {
+            wgpu::CurrentSurfaceTexture::Success(f) => (f, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => (f, true),
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                self.rest = if self.rest <= 0.0 { REST_MIN } else { (self.rest * 2.0).min(REST_MAX) };
+                self.rest_until = Some(Instant::now() + Duration::from_secs_f32(self.rest));
+                return Err(Refusal::Asleep { rest: self.rest });
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                self.rest = HIDDEN_REST;
+                self.rest_until = Some(Instant::now() + Duration::from_secs_f32(self.rest));
+                return Err(Refusal::Hidden { rest: self.rest });
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.reconfigure();
+                return Err(Refusal::Rebuilt("Outdated".to_string()));
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                match self.instance.create_surface(self.window.clone()) {
+                    Ok(surface) => { self.surface = surface; self.reconfigure(); }
+                    Err(_) => self.lost.store(true, std::sync::atomic::Ordering::Relaxed),
+                }
+                return Err(Refusal::Rebuilt("Lost (surface recreated)".to_string()));
+            }
+            wgpu::CurrentSurfaceTexture::Validation => return Err(Refusal::Rebuilt("Validation".to_string())),
+        };
+        self.rest = 0.0;
+        self.rest_until = None;
+        let view = frame.texture.create_view(&Default::default());
+        self.queue.write_buffer(&self.look_buf, 0, bytemuck::cast_slice(&self.look));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let vbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("vbuf"),
+            contents: bytemuck::cast_slice(&geo.vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ibuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ibuf"),
+            contents: bytemuck::cast_slice(&geo.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        {
+            let (target, resolve, store) = match &self.msaa {
+                Some(m) => (m, Some(&view), wgpu::StoreOp::Discard),
+                None => (&view, None, wgpu::StoreOp::Store),
+            };
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: resolve,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(CLEAR), store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if !geo.indices.is_empty() {
+                let n = geo.indices.len() as u32;
+                pass.set_bind_group(0, &self.look_group, &[]);
+                pass.set_vertex_buffer(0, vbuf.slice(..));
+                pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                // the aurora's stretch with the lighten blend, the rest as ever, in order
+                let (lo, hi) = crate::draw::take_lighten(n).unwrap_or((n, n));
+                pass.set_pipeline(&self.pipeline);
+                if lo > 0 { pass.draw_indexed(0..lo, 0, 0..1); }
+                if hi > lo { pass.set_pipeline(&self.lighten); pass.draw_indexed(lo..hi, 0, 0..1); pass.set_pipeline(&self.pipeline); }
+                if n > hi { pass.draw_indexed(hi..n, 0, 0..1); }
+            }
+        }
+        self.queue.submit([enc.finish()]);
+        self.queue.present(frame); // (wgpu 30: presenting moved from the frame to the queue)
+        if suboptimal { self.reconfigure(); } // shown, then the surface brought back in line
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // roadmap: parse SHADER as wgpu would, validate it with every capability
+    // switched on (a real adapter grants fewer, but none of ours are exotic),
+    // then check the vertex stage reads exactly GpuVertex's five attributes.
+    #[test]
+    fn the_shader_compiles_and_reads_the_vertex_we_send() {
+        let module = naga::front::wgsl::parse_str(SHADER).unwrap_or_else(|e| panic!("{}", e.emit_to_string(SHADER)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(SHADER)));
+        let vs = module.entry_points.iter().find(|e| e.name == "vs_main").expect("vs_main");
+        let locations: Vec<u32> = vs.function.arguments.iter().filter_map(|a| match a.binding {
+            Some(naga::Binding::Location { location, .. }) => Some(location),
+            _ => None,
+        }).collect();
+        assert_eq!(locations, vec![0, 1, 2, 3, 4], "the pipeline's vertex_attr_array names these five");
+        assert!(module.entry_points.iter().any(|e| e.name == "fs_main"));
+    }
+}

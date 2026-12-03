@@ -1,0 +1,57 @@
+[package]
+name = "tinsel"
+version = "0.1.0"
+edition = "2021"   # not 2024: preview_box_size's `extern "system"` block would need `unsafe extern` there
+license = "MIT"
+description = "Paper-puppet elves in a blue-hour winter: a Windows screen saver, an XScreenSaver hack, and a screen idle on a Mac or Linux"
+
+[[bin]]
+name = "tinsel"
+path = "src/main.rs"
+
+[dependencies]
+# wgpu 30 (session 3, from 25: Metal on objc2, so no `block` warning on the Mac; WGPU_30_PLAN.md),
+# winit 0.30 (ApplicationHandler).
+wgpu = "30"
+winit = "0.30"
+lyon = "1.0"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.3"
+png = "0.17"   # the sign's picture (pulp/plaque.rs); 0.18 changed output_buffer_size
+
+[profile.release]
+opt-level = 3        # our simulation and shape-building run every frame: full speed (s cost +21% a frame, z +53%)
+lto = true
+codegen-units = 1    # one unit: LTO sees everything (about -14% size)
+strip = true         # no symbols in the binary (on Windows they already go to the .pdb)
+panic = "abort"      # nothing catches a panic; dropping the unwinding tables saves a little (tests unwind regardless)
+
+# the graphics stack mostly runs once (setup, shader translation): built for size
+[profile.release.package.wgpu]
+opt-level = "z"
+[profile.release.package.wgpu-core]
+opt-level = "z"
+[profile.release.package.wgpu-hal]
+opt-level = "z"
+[profile.release.package.naga]
+opt-level = "z"
+[profile.release.package.winit]
+opt-level = "z"
+
+# debug builds (`cargo run -- /w`) keep our code debuggable but run the heavy
+# crates optimised, so a dev window doesn't crawl
+[profile.dev.package."*"]
+opt-level = 2
+
+# Linux: XScreenSaver hands us a window to draw in; its size is asked with
+# the pure-Rust X11 client winit itself already depends on (nothing new built)
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# tests only: XTEST, to press keys on a running Tinsel under Xvfb (shell_tests::x11_press)
+x11rb = { version = "0.13", default-features = false, features = ["xtest"] }
+
+[dev-dependencies]
+# the shader compiler wgpu 30 uses, so a test can validate SHADER without a GPU
+naga = { version = "30", features = ["wgsl-in"] }
