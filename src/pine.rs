@@ -13,6 +13,7 @@
 #![allow(dead_code)]
 
 use crate::camera::Camera;
+use crate::livery::{pack_fx, part_tag, PaintShop, Part, PinePart as P};
 use crate::draw::{GpuVertex, VertexBuffers};
 use crate::ground::{far_snow, haze, Ground};
 use crate::sim::{Rng, Vec2};
@@ -25,10 +26,9 @@ const POP_IN: f32 = 0.86;        // stands up once this far in from the screen's
 const SHUNNED: f32 = 1.0 / 12.0; // pines the elves won't decorate, for reasons the viewer can't quite fathom
 const LIT: f32 = 1.0;            // the V-fold's half facing the light (upper left)...
 const SHADED: f32 = 0.74;        // ...and the half turned from it
-const SNOW_RGB: [f32; 3] = [0.40, 0.44, 0.50];
+// a pine's needles, snow, hoarfrost and trunk are its parts (livery.rs: PinePart, stock as they always were; the
+// needles each tree's own roll of GREENS until someone finishes them)
 // polar hoarfrost's ink (the pattern: draw::frost), a pale ice, under the cap
-const FROST_RGB: [f32; 3] = [0.54, 0.59, 0.61];
-const TRUNK_RGB: [f32; 3] = [0.13, 0.075, 0.04];
 const GREENS: [[f32; 3]; 4] = [[0.020, 0.090, 0.050], [0.014, 0.072, 0.060], [0.030, 0.100, 0.040], [0.018, 0.060, 0.045]];
 
 /// Depth rows of the grove: (near z, far z, cell width along x, chance a cell has a pine).
@@ -71,7 +71,7 @@ pub struct Pine {
     pub base: f32,       // the land's height under it
     tiers: u8,
     seed: u64,
-    green: [f32; 3],
+    pub green: [f32; 3],
     widths: Vec<f32>,    // each tier's half-width (x height)
     pub shunned: bool,   // the elves won't decorate it; nobody knows why
     pub deco: Vec<Option<Bauble>>,     // per_side baubles each side of the crease (left first, bottom up; then right)
@@ -116,6 +116,18 @@ const ROCK_C: f32 = 2.6;      // its damping: a quarter of critical, one swing b
 const BRUSH_AGAIN: f32 = 1.2; // seconds before a brushed pine can be brushed again
 
 impl Pine {
+    /// A pine for a portrait (the tuner's coin): the first that grows in the row by the stage from this seed,
+    /// standing up, at x, z. (Most cells there grow one, so the search is short.)
+    pub fn for_portrait(seed: u64, x: f32, z: f32) -> Pine {
+        let mut p = (0..10_000).find_map(|cell| Pine::grow(seed, 0, cell)).expect("a pine grows within 10,000 cells");
+        p.x = x;
+        p.z = z;
+        p.fold = 0.0;
+        p.up = true;
+        p.wait = 0.0;
+        p
+    }
+
     // roadmap: one pine from its cell's dice: where in the cell, how tall
     // (taller up the slope reads as hills of forest), how many tiers, each
     // tier's width tapering to the top with a little jitter, which green.
@@ -369,18 +381,41 @@ impl Pine {
     // hem, lit or shaded by which half it's on. A cap of snow on the top.
     /// `gleam`: the shine look is on: baubles gleam now and then (draw::gleam).
     /// `frost`: the polar setting: hoarfrost printed on the needles (draw::frost).
-    pub fn draw(&self, geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32, clock: f32, wind: f32, gleam: bool, frost: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&self, geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32, clock: f32, wind: f32, gleam: bool, frost: bool, shop: &PaintShop) {
         let hz = haze(self.z);
         let far = far_snow();
         let tint = |c: [f32; 3], k: f32| { let m = 0.9 * hz; [(c[0] * k) * (1.0 - m) + far[0] * m, (c[1] * k) * (1.0 - m) + far[1] * m, (c[2] * k) * (1.0 - m) + far[2] * m, 1.0] };
-        let ink = [self.green[0] * 0.3, self.green[1] * 0.3, self.green[2] * 0.3];
+        // the needles' ink: this tree's own green, unless the pines have been finished; its outline a darker shade of it
+        let needles = shop.ink(P::Needles, self.green);
+        let ink = [needles[0] * 0.3, needles[1] * 0.3, needles[2] * 0.3];
+        // roadmap: one patch of a part: flat in the part's ink (shaded by k), or
+        // its finish's cloth over that (uvs from the patch's own points in
+        // heights, so the pattern rides the tree and sways with it); its
+        // vertices tagged with the part and carrying its effect (livery::part_tag)
+        let part_fan = |geo: &mut VertexBuffers<GpuVertex, u32>, ring: &[Vec2], local: &[Vec2], part: P, rolled: [f32; 3], k: f32| {
+            let v0 = geo.vertices.len();
+            let p = Part::from(part);
+            fan(geo, aspect, ring, tint(shop.ink(p, rolled), k));
+            if let Some(f) = shop.get(p).filter(|f| f.cloth.spec.weave != crate::fabric::Weave::Plain) {
+                for l in &f.cloth.layers {
+                    let uvs: Vec<[f32; 2]> = local.iter().map(|q| crate::fabric::Cloth::uv(l, q.scale(self.h))).collect();
+                    let c = tint([l.ink[0], l.ink[1], l.ink[2]], k);
+                    crate::puppet::fan_uv(geo, aspect, ring, &uvs, [c[0], c[1], c[2], l.ink[3]], l.code);
+                }
+            }
+            let body: Vec<Vec2> = local.iter().map(|q| q.scale(self.h)).collect();
+            crate::puppet::finish_fx(geo, aspect, ring, &body, shop.get(p), None, k, &tint);
+            let fx = part_tag(pack_fx(shop.get(p).and_then(|f| f.over)), p.k);
+            for v in &mut geo.vertices[v0..] { v.fx = fx; }
+        };
         let sway = 0.025 * wind + 0.008 * (clock * 0.7 + (self.seed % 100) as f32).sin();
         let pts = |ring: &[Vec2]| -> Option<Vec<Vec2>> { ring.iter().map(|q| self.to_screen(cam, q.x, q.y, sway)).collect() };
         let rim = 0.014;
         // trunk
         let trunk = [Vec2::new(-0.04, -0.02), Vec2::new(0.04, -0.02), Vec2::new(0.035, 0.2), Vec2::new(-0.035, 0.2)];
         if let Some(p) = pts(&grow(&trunk, rim)) { fan(geo, aspect, &p, tint(ink, 1.0)); }
-        if let Some(p) = pts(&trunk) { fan(geo, aspect, &p, tint(TRUNK_RGB, 1.0)); }
+        if let Some(p) = pts(&trunk) { part_fan(geo, &p, &trunk, P::Trunk, [0.0; 3], 1.0); }
         let n = self.tiers as usize;
         let span = 0.86 / n as f32;
         for k in 0..n {
@@ -408,15 +443,25 @@ impl Pine {
                 let code = crate::draw::pattern::FROST | (pairs(w * self.h) << 8) | (pairs((apex.y - yb) * self.h) << 16);
                 let shift = [crate::draw::FROST_SHIFT * ((self.seed % 13) as f32 - 6.0), crate::draw::FROST_SHIFT * (((self.seed / 13) % 13) as f32 - 6.0)];
                 let at = |q: &Vec2| [q.x * self.h / cell + shift[0], (q.y - yb) * self.h / cell + shift[1]];
+                // the needles first, whole (their ink and any weave: session 4, Dustan's frosted gingham pine
+                // came out plain), then the hoarfrost printed over them as a see-through sheet: its ground the
+                // frost's own ink at no alpha, its print that ink opaque, so only the print shows. Its tag is the
+                // needles', where a click lands; the frost's ink is chosen by its chip
+                let hoar = shop.ink(P::Hoarfrost, [0.0; 3]);
+                let fx = part_tag(pack_fx(shop.get(P::Needles).and_then(|f| f.over)), P::Needles as u8);
                 for (half, k) in [(&left, LIT), (&right, SHADED)] {
                     if let Some(p) = pts(half) {
+                        part_fan(geo, &p, half, P::Needles, self.green, k);
+                        let v0 = geo.vertices.len();
                         let uv: Vec<[f32; 2]> = half.iter().map(at).collect();
-                        fan_printed(geo, aspect, &p, &uv, tint(self.green, k), tint(FROST_RGB, k), code);
+                        let rime = tint(hoar, k);
+                        fan_printed(geo, aspect, &p, &uv, [rime[0], rime[1], rime[2], 0.0], rime, code);
+                        for v in &mut geo.vertices[v0..] { v.fx = fx; }
                     }
                 }
             } else {
-                if let Some(p) = pts(&left) { fan(geo, aspect, &p, tint(self.green, LIT)); }
-                if let Some(p) = pts(&right) { fan(geo, aspect, &p, tint(self.green, SHADED)); }
+                if let Some(p) = pts(&left) { part_fan(geo, &p, &left, P::Needles, self.green, LIT); }
+                if let Some(p) = pts(&right) { part_fan(geo, &p, &right, P::Needles, self.green, SHADED); }
             }
             // snow along the hem: a band just inside it
             for j in 0..hem.len() - 1 {
@@ -424,11 +469,11 @@ impl Pine {
                 let lift = 0.04;
                 let quad = [a, b, Vec2::new(b.x * 0.9, b.y + lift), Vec2::new(a.x * 0.9, a.y + lift)];
                 let k_shade = if a.x + b.x > 0.0 { SHADED + 0.1 } else { LIT };
-                if let Some(p) = pts(&quad) { fan(geo, aspect, &p, tint(SNOW_RGB, k_shade)); }
+                if let Some(p) = pts(&quad) { part_fan(geo, &p, &quad, P::Snow, [0.0; 3], k_shade); }
             }
             if k == n - 1 {
                 let cap = [apex, Vec2::new(0.05, apex.y - 0.09), Vec2::new(-0.05, apex.y - 0.09)];
-                if let Some(p) = pts(&cap) { fan(geo, aspect, &p, tint(SNOW_RGB, LIT)); }
+                if let Some(p) = pts(&cap) { part_fan(geo, &p, &cap, P::Snow, [0.0; 3], LIT); }
             }
         }
         // tinsel (a gift box): three silver swags across the branches, glinting in short pieces
@@ -469,7 +514,17 @@ impl Pine {
             let circle = |cx: f32, cy: f32, rr: f32| -> Vec<Vec2> { (0..12).map(|k| { let a = k as f32 / 12.0 * std::f32::consts::TAU; Vec2::new(cx + rr * a.cos(), cy + rr * a.sin()) }).collect() };
             let shade = if b.at.x > 0.0 { SHADED + 0.15 } else { LIT };
             if let Some(p) = pts(&circle(b.at.x, b.at.y, r * 1.3)) { fan(geo, aspect, &p, tint([0.02, 0.02, 0.03], 1.0)); }
-            if let Some(p) = pts(&circle(b.at.x, b.at.y, r)) { fan(geo, aspect, &p, tint(b.color, shade)); }
+            // its glass: as its elf chose it, tinted if the baubles have been (livery: PinePart::Baubles); tagged as
+            // the baubles, with their effect, so a click in the tuner finds them
+            if let Some(p) = pts(&circle(b.at.x, b.at.y, r)) {
+                let v0 = geo.vertices.len();
+                let glass = shop.ink(P::Baubles, b.color);
+                fan(geo, aspect, &p, tint(glass, shade));
+                let body: Vec<Vec2> = circle(b.at.x, b.at.y, r).iter().map(|q| q.scale(self.h)).collect();
+                crate::puppet::finish_fx(geo, aspect, &p, &body, shop.get(P::Baubles), Some(glass), shade, &tint);
+                let fx = part_tag(pack_fx(shop.get(P::Baubles).and_then(|f| f.over)), P::Baubles as u8);
+                for v in &mut geo.vertices[v0..] { v.fx = fx; }
+            }
             let cap = [Vec2::new(b.at.x - r * 0.35, b.at.y + r * 0.85), Vec2::new(b.at.x + r * 0.35, b.at.y + r * 0.85), Vec2::new(b.at.x + r * 0.35, b.at.y + r * 1.35), Vec2::new(b.at.x - r * 0.35, b.at.y + r * 1.35)];
             if let Some(p) = pts(&cap) { fan(geo, aspect, &p, tint([0.30, 0.26, 0.16], shade)); }
             if let Some(p) = pts(&circle(b.at.x - r * 0.35, b.at.y + r * 0.35, r * 0.28)) { fan(geo, aspect, &p, tint([0.55, 0.55, 0.52], shade)); }
@@ -556,14 +611,14 @@ impl Pine {
         for f in &self.falling {
             let ring: Option<Vec<Vec2>> = (0..12).map(|k| { let a = k as f32 / 12.0 * std::f32::consts::TAU;
                 cam.project(self.x + f.dx + BAUBLE_R * a.cos(), f.y + BAUBLE_R * a.sin(), self.z + f.dz) }).collect();
-            if let Some(p) = ring { fan(geo, aspect, &p, tint(f.color, 1.0)); }
+            if let Some(p) = ring { fan(geo, aspect, &p, tint(shop.ink(P::Baubles, f.color), 1.0)); }
         }
         // fumbles in the snow at its foot (only once it stands: they lie where it was decorated)
         if self.fold.abs() < 0.5 {
             for f in &self.fallen {
                 let ring: Option<Vec<Vec2>> = (0..12).map(|k| { let a = k as f32 / 12.0 * std::f32::consts::TAU;
                     cam.project(self.x + f.dx + BAUBLE_R * a.cos(), self.base + 0.01, self.z + f.dz + 0.5 * BAUBLE_R * a.sin()) }).collect();
-                if let Some(p) = ring { fan(geo, aspect, &p, tint(f.color, 0.8)); }
+                if let Some(p) = ring { fan(geo, aspect, &p, tint(shop.ink(P::Baubles, f.color), 0.8)); }
                 if gleam {
                     // a fumble in the snow gleams too
                     let k = crate::draw::gleam_now(f.dx * 9.0 + f.dz * 5.0, clock);
@@ -661,6 +716,74 @@ mod tests {
 
     fn cam_at(x: f32) -> Camera { Camera::new(1.0 / 8.0, crate::scene::horizon(0.0)).at_x(x) }
 
+    // roadmap: every way a pine is drawn: a few trees (seeds), each bare and
+    // trimmed, each with and without polar frost on its needles, and one
+    // with every gift box's gift on it (tinsel, mistletoe, the weird star),
+    // all close (z 3) so little haze mixes in. Each as a drawing the
+    // paint-by-numbers check can call.
+    type Draw = Box<dyn Fn(&mut VertexBuffers<GpuVertex, u32>, &PaintShop)>;
+    fn every_pose() -> Vec<(String, Draw)> {
+        let cam = Camera::new(1.0 / 8.0, crate::scene::horizon(0.0));
+        let mut out: Vec<(String, Draw)> = Vec::new();
+        for seed in [0x7EE5u64, 0xB0B, 0xC0FFEE] {
+            for (trimmed, frost) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut p = Pine::for_portrait(seed, 0.0, 1.5);
+                if trimmed { p.trim(); }
+                out.push((format!("{seed:x}_{}{}", if trimmed { "trimmed" } else { "bare" }, if frost { "_frost" } else { "" }),
+                          Box::new(move |g: &mut VertexBuffers<GpuVertex, u32>, s: &PaintShop| p.draw(g, &cam, 16.0 / 9.0, 2.0, 0.2, false, frost, s))));
+            }
+        }
+        let mut p = Pine::for_portrait(0x7EE5, 0.0, 1.5);
+        p.trim();
+        p.tinsel = true; p.mistletoe = true; p.odd_star = true;
+        out.push(("gifted".into(), Box::new(move |g: &mut VertexBuffers<GpuVertex, u32>, s: &PaintShop| p.draw(g, &cam, 16.0 / 9.0, 2.0, 0.2, true, false, s))));
+        out
+    }
+
+    #[test]
+    fn every_part_is_named_in_every_pose_paint_by_numbers() {
+        let poses = every_pose();
+        let refs: Vec<(String, &dyn Fn(&mut VertexBuffers<GpuVertex, u32>, &PaintShop))> = poses.iter().map(|(n, f)| (n.clone(), f.as_ref() as &dyn Fn(&mut _, &_))).collect();
+        crate::livery::numbers::check_with(crate::livery::Species::Pine, &refs, &GREENS);
+    }
+
+    // roadmap: the contact sheet: every pose loud (top), then dressed
+    // (bottom: pink-and-white gingham needles, Dustan's custom white fringe in
+    // a pale blue, a rose hoarfrost, a gold trunk), to out/pine_numbers.png.
+    // cargo test --release mirror_pine_numbers -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn mirror_pine_numbers() {
+        use crate::fabric::{Cloth, Spec, Weave};
+        use crate::livery::{Finish, PinePart as P};
+        let loud = crate::livery::numbers::loud(crate::livery::Species::Pine);
+        let mut dressed = PaintShop::stock();
+        dressed.set(P::Needles, Finish::with(Cloth::from_spec(Spec::new(Weave::Gingham, &[[0.56, 0.30, 0.40], [0.58, 0.56, 0.52]])), None));
+        dressed.set(P::Snow, Finish::plain([0.38, 0.48, 0.60]));
+        dressed.set(P::Hoarfrost, Finish::plain([0.60, 0.42, 0.50]));
+        dressed.set(P::Trunk, Finish::plain([0.40, 0.30, 0.08]));
+        let poses = every_pose();
+        let n = poses.len() as f32;
+        let (w, h) = (2200usize, 440usize);
+        let a = w as f32 / h as f32;
+        let mut geo = VertexBuffers::new();
+        for (row, shop) in [&loud, &dressed].into_iter().enumerate() {
+            for (i, (_, draw)) in poses.iter().enumerate() {
+                let start = geo.vertices.len();
+                draw(&mut geo, shop);
+                let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+                for v in &geo.vertices[start..] { for j in 0..2 { lo[j] = lo[j].min(v.pos[j]); hi[j] = hi[j].max(v.pos[j]); } }
+                let cw = 2.0 * a / n;
+                let k = (0.9 * cw / ((hi[0] - lo[0]) * 16.0 / 9.0).max(1e-4)).min(0.9 / (hi[1] - lo[1]).max(1e-4));
+                let (cx, cy) = (-a + cw * (i as f32 + 0.5), 0.5 - row as f32);
+                for v in &mut geo.vertices[start..] { v.pos = [(cx + (v.pos[0] - 0.5 * (lo[0] + hi[0])) * 16.0 / 9.0 * k) / a, cy + (v.pos[1] - 0.5 * (lo[1] + hi[1])) * k]; }
+            }
+        }
+        std::fs::create_dir_all("out").unwrap();
+        crate::mirror::save_png("out/pine_numbers.png", &crate::mirror::raster(&geo, w, h, 2, crate::gpu::CLEAR_RGB), w, h).unwrap();
+        eprintln!("out/pine_numbers.png: {}", poses.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" "));
+    }
+
     #[test]
     fn the_same_land_regrows_the_same_pines() {
         let ground = Ground::stage(4, vec![]);
@@ -721,12 +844,12 @@ mod tests {
         let mut g = Grove::new(2);
         g.update(&cam_at(0.0), 16.0 / 9.0, &ground, 0.1);
         let mut geo = VertexBuffers::new();
-        for p in &g.pines { p.draw(&mut geo, &cam_at(0.0), 16.0 / 9.0, 3.0, 0.4, true, true); }
+        for p in &g.pines { p.draw(&mut geo, &cam_at(0.0), 16.0 / 9.0, 3.0, 0.4, true, true, PaintShop::stock_ref()); }
         assert!(!geo.indices.is_empty());
         for v in &geo.vertices {
             assert!(v.pos.iter().all(|c| c.is_finite()));
         }
-        for c in [SNOW_RGB, TRUNK_RGB, FROST_RGB].iter().chain(GREENS.iter()) { assert!(c.iter().all(|x| *x <= 0.61)); }
+        for c in GREENS.iter() { assert!(c.iter().all(|x| *x <= 0.61)); } // (the snow, frost and trunk: the livery catalogue's own test)
     }
 
     #[test]
@@ -760,7 +883,7 @@ mod tests {
         let mut order: Vec<&Pine> = g.pines.iter().collect();
         order.sort_by(|a, b| b.z.total_cmp(&a.z));
         let mut behind = f32::MAX;
-        for p in order { ground.draw_range(&mut geo, &cam, 16.0 / 9.0, p.z, behind); p.draw(&mut geo, &cam, 16.0 / 9.0, 1.0, 0.3, false, std::env::var("MIRROR_FROST").is_ok()); behind = p.z; }
+        for p in order { ground.draw_range(&mut geo, &cam, 16.0 / 9.0, p.z, behind); p.draw(&mut geo, &cam, 16.0 / 9.0, 1.0, 0.3, false, std::env::var("MIRROR_FROST").is_ok(), PaintShop::stock_ref()); behind = p.z; }
         ground.draw_range(&mut geo, &cam, 16.0 / 9.0, f32::MIN, behind);
         save_png("/home/claude/out/near_pine.png", &raster(&geo, 960, 540, 2, crate::gpu::CLEAR_RGB), 960, 540).unwrap();
     }

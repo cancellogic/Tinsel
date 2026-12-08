@@ -18,6 +18,7 @@ use crate::ground::{far_snow, haze};
 use crate::penguin::Kit;
 use crate::sim::{Rng, Vec2};
 use crate::wear::{plans, Kind, Place, Tails, Worn};
+use crate::livery::{PaintShop, ReindeerPart as R};
 
 pub const RUN: f32 = 2.6;        // a deer's run (world units/s)
 pub const HOP: f32 = 0.6;        // a leap's length (s)...
@@ -57,21 +58,16 @@ const PEND_G: f32 = 75.0;        // a leg as a double pendulum: gravity over len
 const PEND_E: f32 = 4.3;         // ...the energy its hip keeps it at (x PEND_G: the lower link well over the top)...
 const PEND_DRIVE: f32 = 110.0;   // ...and how hard the hip pumps toward that
 const ROTOR_HZ: f32 = 7.0;       // a shin rotor's turns a second
-const GOGGLE_RED: [f32; 3] = [0.5, 0.08, 0.06];   // a red bauble
-const GOGGLE_GOLD: [f32; 3] = [0.58, 0.45, 0.12];  // its cap's gold, for the strap
+// the goggles' lenses and strap are parts (livery.rs: ReindeerPart::Lenses, Strap); the glint is no part of it
 const GOGGLE_GLINT: [f32; 3] = [0.61, 0.58, 0.52]; // a bauble's shine
 const BLUR: [f32; 3] = [0.58, 0.58, 0.6]; // a rotor's sweep: a pale grey blur (paper colours stay under 0.61)
 const NOD_RATE: f32 = 3.0;       // how briskly the head goes down to the snow and back
 const FAR_HAZE: f32 = 0.78;      // a far deer is mostly winter haze
 
-const COAT: [f32; 3] = [0.34, 0.22, 0.13];
 const WRAPS: [(f32, f32, f32); 2] = [(0.26, 0.46, 0.84), (0.1, 0.32, 0.96)]; // a scarf's turns: along the neck, and shade
 const KNOT: Vec2 = Vec2 { x: 0.43, y: 0.74 }; // ...tied at the throat, between the turns
 const NECK_STRETCH: f32 = 0.24; // a full nod drops the muzzle this much further (heights): just above the snow (0.3: a giraffe in reverse, nose under it)
-const RUFF: [f32; 3] = [0.56, 0.52, 0.44];  // the pale neck ruff, belly and rump
-const ANTLER: [f32; 3] = [0.54, 0.47, 0.34];
-const HOOF: [f32; 3] = [0.08, 0.06, 0.05];
-const NOSE: [f32; 3] = [0.16, 0.09, 0.06];
+// its coat, ruff, antlers, hooves and nose are its parts (livery.rs: ReindeerPart, stock as they always were)
 const SOOT: [f32; 3] = [0.01, 0.01, 0.01];
 const EYE: [f32; 3] = [0.02, 0.02, 0.02];
 
@@ -332,14 +328,14 @@ impl Deer {
     /// A pronk: straight up on four stiff legs and down again, for no reason anyone can give.
     pub fn pronk(&mut self) { self.hop = PRONK; self.hop_len = PRONK; self.hop_high = PRONK_HIGH; }
 
-    pub fn draw(&self, geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32) {
+    pub fn draw(&self, geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32, shop: &PaintShop) {
         // a leap: an arc up and over, legs flung (the gallop carries on in the air); a stomp, a little one
         let up = self.up(); // aloft (a flier), or sunk in a drift
         let Some(c) = cam.project(self.at.x, up, self.at.y) else { return };
         let Some(u) = cam.project(self.at.x, up + 1.0, self.at.y) else { return };
         let per_world = (u.y - c.y).abs();
         let hz = if self.far { FAR_HAZE.max(haze(self.at.y)) } else { haze(self.at.y) * 0.9 };
-        let mut k = Kit { geo, c, unit: per_world * self.h, dir: self.dir, sx: 1.0, sy: 1.0, aspect, hz, far: far_snow(), fade: self.fade, h: self.h, over: 0.0, pass: 0 };
+        let mut k = Kit { shop, geo, c, unit: per_world * self.h, dir: self.dir, sx: 1.0, sy: 1.0, aspect, hz, far: far_snow(), fade: self.fade, h: self.h, over: 0.0, pass: 0 };
         let bob = self.bob();
         // the whole deer turned about its middle (a flier's wobble, a tumble, a shake): every point, every oval's lean
         let (piv, pitch) = (Vec2::new(0.0, 0.64), self.pitch);
@@ -350,32 +346,31 @@ impl Deer {
         self.leg(&mut k, 3, Vec2::new(-0.3, 0.62 + bob), 0.72, &tw);
         self.antler_beam(&mut k, false, &hf);
         // body
-        k.oval(tw(Vec2::new(0.0, 0.64 + bob)), 0.42, 0.17, 0.03 + pitch, COAT, 1.0);
-        k.oval(tw(Vec2::new(0.02, 0.55 + bob)), 0.3, 0.06, 0.03 + pitch, RUFF, 0.9);
-        k.oval(tw(Vec2::new(-0.38, 0.68 + bob)), 0.07, 0.08, pitch, RUFF, 0.95);
-        k.poly(&[tw(Vec2::new(-0.42, 0.76 + bob)), tw(Vec2::new(-0.5, 0.72 + bob)), tw(Vec2::new(-0.42, 0.7 + bob))], RUFF, 0.95);
+        k.oval_part(tw(Vec2::new(0.0, 0.64 + bob)), 0.42, 0.17, 0.03 + pitch, R::Coat, 1.0);
+        k.oval_part(tw(Vec2::new(0.02, 0.55 + bob)), 0.3, 0.06, 0.03 + pitch, R::Ruff, 0.9);
+        k.oval_part(tw(Vec2::new(-0.38, 0.68 + bob)), 0.07, 0.08, pitch, R::Ruff, 0.95);
+        k.poly_part(&[tw(Vec2::new(-0.42, 0.76 + bob)), tw(Vec2::new(-0.5, 0.72 + bob)), tw(Vec2::new(-0.42, 0.7 + bob))], R::Ruff, 0.95);
         // neck and ruff
         let neck = [hf(Vec2::new(0.22, 0.62)), hf(Vec2::new(0.38, 0.7)), hf(Vec2::new(0.6, 0.98)), hf(Vec2::new(0.48, 1.04)), hf(Vec2::new(0.24, 0.8))];
-        k.poly(&neck, COAT, 1.0);
-        k.poly(&[hf(Vec2::new(0.3, 0.64)), hf(Vec2::new(0.44, 0.72)), hf(Vec2::new(0.52, 0.9)), hf(Vec2::new(0.4, 0.86)), hf(Vec2::new(0.33, 0.74))], RUFF, 0.95);
+        k.poly_part(&neck, R::Coat, 1.0);
+        k.poly_part(&[hf(Vec2::new(0.3, 0.64)), hf(Vec2::new(0.44, 0.72)), hf(Vec2::new(0.52, 0.9)), hf(Vec2::new(0.4, 0.86)), hf(Vec2::new(0.33, 0.74))], R::Ruff, 0.95);
         // head
         let rot_nod = -1.25 * self.nod + pitch;
-        k.poly(&[hf(Vec2::new(0.5, 1.05)), hf(Vec2::new(0.44, 1.14)), hf(Vec2::new(0.53, 1.08))], COAT, 0.85); // ear
-        k.oval(hf(Vec2::new(0.63, 0.99)), 0.15, 0.075, -0.35 + rot_nod, COAT, 1.0);
+        k.poly_part(&[hf(Vec2::new(0.5, 1.05)), hf(Vec2::new(0.44, 1.14)), hf(Vec2::new(0.53, 1.08))], R::Coat, 0.85); // ear
+        k.oval_part(hf(Vec2::new(0.63, 0.99)), 0.15, 0.075, -0.35 + rot_nod, R::Coat, 1.0);
         k.dot(hf(Vec2::new(0.58, 1.03)), 0.016, EYE, 1.0);
         if self.goggles {
             // two baubles for lenses, the far one peeking past the brow, a strap of gold between them over the nose
             // (each lens rimmed in gold, as a bauble's cap is; big enough to read as goggles, not a red eye)
-            self.stick(&mut k, hf(Vec2::new(0.47, 1.06)), hf(Vec2::new(0.57, 1.04)), 0.016, GOGGLE_GOLD, 0.9); // the strap back round its head
-            self.stick(&mut k, hf(Vec2::new(0.575, 1.035)), hf(Vec2::new(0.67, 1.055)), 0.016, GOGGLE_GOLD, 0.9);
-            k.dot(hf(Vec2::new(0.67, 1.055)), 0.05, GOGGLE_GOLD, 0.75);
-            k.dot(hf(Vec2::new(0.67, 1.055)), 0.038, GOGGLE_RED, 0.75);
-            k.dot(hf(Vec2::new(0.575, 1.035)), 0.058, GOGGLE_GOLD, 1.0);
-            k.dot(hf(Vec2::new(0.575, 1.035)), 0.045, GOGGLE_RED, 1.0);
+            k.stick_part(hf(Vec2::new(0.47, 1.06)), hf(Vec2::new(0.57, 1.04)), 0.016, R::Strap, 0.9); // the strap back round its head
+            k.stick_part(hf(Vec2::new(0.575, 1.035)), hf(Vec2::new(0.67, 1.055)), 0.016, R::Strap, 0.9);
+            k.dot_part(hf(Vec2::new(0.67, 1.055)), 0.05, R::Strap, 0.75);
+            k.dot_part(hf(Vec2::new(0.67, 1.055)), 0.038, R::Lenses, 0.75);
+            k.dot_part(hf(Vec2::new(0.575, 1.035)), 0.058, R::Strap, 1.0);
+            k.dot_part(hf(Vec2::new(0.575, 1.035)), 0.045, R::Lenses, 1.0);
             k.dot(hf(Vec2::new(0.56, 1.052)), 0.013, GOGGLE_GLINT, 1.0);
         }
-        let nose = [NOSE[0] + (SOOT[0] - NOSE[0]) * self.soot, NOSE[1] + (SOOT[1] - NOSE[1]) * self.soot, NOSE[2] + (SOOT[2] - NOSE[2]) * self.soot];
-        k.oval(hf(Vec2::new(0.76, 0.935)), 0.034, 0.027, rot_nod, nose, 1.0);
+        k.oval_part_toward(hf(Vec2::new(0.76, 0.935)), 0.034, 0.027, rot_nod, R::Nose, 1.0, SOOT, self.soot); // blackening with smoke
         // the near beam and its tines, and what's racked on them
         self.antler_beam(&mut k, true, &hf);
         // near legs
@@ -401,11 +396,11 @@ impl Deer {
         let off = if near { Vec2::new(0.0, 0.0) } else { Vec2::new(-0.06, 0.03) };
         let _ = off;
         let pts: Vec<Vec2> = (0..=10).map(|j| Deer::beam(near, j as f32 / 10.0)).collect();
-        for j in 1..pts.len() { self.stick(k, hf(pts[j - 1]), hf(pts[j]), 0.03 * (1.0 - 0.45 * j as f32 / 10.0), ANTLER, shade); }
+        for j in 1..pts.len() { k.stick_part(hf(pts[j - 1]), hf(pts[j]), 0.03 * (1.0 - 0.45 * j as f32 / 10.0), R::Beam, shade); }
         for i in 0..self.tines {
             let (root, tip, n) = self.tine_at(i);
             if n != near { continue; }
-            self.stick(k, hf(root), hf(tip), 0.019, ANTLER, shade);
+            k.stick_part(hf(root), hf(tip), 0.019, if i < 2 { R::BrowTines } else { R::Tines }, shade); // the first each side is the brow tine (tine_at)
             // what's racked here: a mitten dangles from the tip; a hat perches on it
             if let Some(g) = self.worn.get(Place::Tine(i)) {
                 let t = hf(tip);
@@ -437,15 +432,6 @@ impl Deer {
         }
     }
 
-    /// A stick of card from a to b, `w` wide (its frame's units), ink-rimmed.
-    fn stick(&self, k: &mut Kit, a: Vec2, b: Vec2, w: f32, rgb: [f32; 3], shade: f32) {
-        let d = b.sub(a);
-        if d.len() < 1e-5 { return; }
-        let n = Vec2::new(-d.y, d.x).norm().scale(0.5 * w);
-        let e = d.norm().scale(0.3 * w);
-        k.poly(&[a.sub(e).add(n), b.add(e).add(n), b.add(e).sub(n), a.sub(e).sub(n)], rgb, shade);
-    }
-
     /// One leg: upper card from its hip or shoulder, shin from the knee, a hoof.
     fn leg(&self, k: &mut Kit, j: usize, hip: Vec2, shade: f32, tw: &dyn Fn(Vec2) -> Vec2) {
         let [up, _, shin, _] = self.legs[j];
@@ -460,17 +446,17 @@ impl Deer {
             let back = hub.add(Vec2::new(-0.3 * a.cos(), -0.025 * a.sin()));
             let (knee, hub, tip, back) = (tw(knee), tw(hub), tw(tip), tw(back));
             k.oval(hub, 0.31, 0.03, self.pitch, BLUR, 0.6 * shade);
-            self.stick(k, tw(hip), knee, 0.09, COAT, shade);
-            if self.legs_do == Legs::Drone { self.stick(k, knee, hub, 0.04, COAT, shade); }
-            self.stick(k, back, tip, 0.04, COAT, shade);
-            k.oval(tip, 0.035, 0.022, self.pitch, HOOF, shade);
+            k.stick_part(tw(hip), knee, 0.09, R::Coat, shade);
+            if self.legs_do == Legs::Drone { k.stick_part(knee, hub, 0.04, R::Coat, shade); }
+            k.stick_part(back, tip, 0.04, R::Coat, shade);
+            k.oval_part(tip, 0.035, 0.022, self.pitch, R::Hooves, shade);
             return;
         }
         let foot = knee.add(Vec2::new(0.0, -0.3).rot(up + shin));
         let (hip, knee, foot) = (tw(hip), tw(knee), tw(foot));
-        self.stick(k, hip, knee, 0.09, COAT, shade);
-        self.stick(k, knee, foot, 0.05, COAT, shade);
-        k.oval(foot, 0.035, 0.022, up + shin + self.pitch, HOOF, shade);
+        k.stick_part(hip, knee, 0.09, R::Coat, shade);
+        k.stick_part(knee, foot, 0.05, R::Coat, shade);
+        k.oval_part(foot, 0.035, 0.022, up + shin + self.pitch, R::Hooves, shade);
     }
 
     // (the tails go on the screen as the body does, a stage flat: its offset from the body's foot, at the body's
@@ -505,6 +491,82 @@ impl Deer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // roadmap: every way a reindeer can be drawn: standing, at a run, head
+    // down at the snow, and each of its legs' doings (pawing, a pronk's stiff
+    // legs, flapping, flailing, folded in a drift, the three flying lessons and
+    // the muskox ride's leap), the aviator in goggles, a nose half black with
+    // smoke, and one far off in the hills. Twelve tines, so every kind shows.
+    // Placed close (z 1.5) so no haze mixes in, but for the far one.
+    fn every_pose() -> Vec<(String, Deer)> {
+        let mut rng = Rng::new(9);
+        let mut out = Vec::new();
+        let mut one = |name: &str, f: &dyn Fn(&mut Deer)| {
+            let mut d = Deer::new(1, Vec2::new(0.0, 1.5), 1.0, false, &mut rng);
+            d.tines = 12;
+            d.worn = Worn::body(&plans::deer(12));
+            f(&mut d);
+            for _ in 0..40 { d.step(0.05); }
+            out.push((name.to_string(), d));
+        };
+        one("standing", &|_| {});
+        one("running", &|d| d.speed = RUN);
+        one("nodding", &|d| { d.nod_to = 1.0; d.nod = 1.0; });
+        for (name, legs) in [("paw", Legs::Paw), ("stiff", Legs::Stiff), ("flap", Legs::Flap), ("flail", Legs::Flail), ("fold", Legs::Fold),
+                             ("pendulum", Legs::Pendulum), ("rotor", Legs::Rotor), ("drone", Legs::Drone), ("leap", Legs::Leap)] {
+            one(name, &move |d| { d.legs_do = legs; d.air = if legs == Legs::Fold { -0.2 } else { 0.4 }; });
+        }
+        one("goggles", &|d| d.goggles = true);
+        one("sooty", &|d| d.soot = 0.5);
+        one("far", &|d| d.far = true);
+        out
+    }
+
+    // roadmap: the paint-by-numbers check (livery::numbers) over every pose.
+    #[test]
+    fn every_part_is_named_in_every_pose_paint_by_numbers() {
+        let cam = Camera::new(1.0 / 8.0, crate::scene::horizon(0.0));
+        let draws: Vec<(String, Box<dyn Fn(&mut VertexBuffers<GpuVertex, u32>, &PaintShop)>)> = every_pose().into_iter()
+            .map(|(n, d)| (n, Box::new(move |g: &mut VertexBuffers<GpuVertex, u32>, s: &PaintShop| d.draw(g, &cam, 16.0 / 9.0, s)) as Box<dyn Fn(&mut _, &_)>)).collect();
+        let refs: Vec<(String, &dyn Fn(&mut VertexBuffers<GpuVertex, u32>, &PaintShop))> = draws.iter().map(|(n, f)| (n.clone(), f.as_ref())).collect();
+        crate::livery::numbers::check(crate::livery::Species::Reindeer, &refs);
+    }
+
+    // roadmap: the contact sheet: every pose in the loud livery (top) and in
+    // a royal-tartan coat with gold-leafed antlers noted (bottom), to
+    // out/deer_numbers.png.
+    // cargo test --release mirror_deer_numbers -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn mirror_deer_numbers() {
+        use crate::livery::{Effect, Finish, Overlay};
+        let loud = crate::livery::numbers::loud(crate::livery::Species::Reindeer);
+        let mut dressed = PaintShop::stock();
+        dressed.set(R::Coat, Finish::with(crate::fabric::royal(), None));
+        dressed.set(R::Ruff, Finish::plain([0.58, 0.56, 0.50]));
+        for p in [R::Beam, R::BrowTines, R::Tines] { dressed.set(p, Finish::with(crate::fabric::Cloth::plain([0.58, 0.45, 0.12]), Some(Overlay::new(Effect::MetalLeaf)))); }
+        let poses = every_pose();
+        let n = poses.len() as f32;
+        let (w, h) = (2200usize, 360usize);
+        let a = w as f32 / h as f32;
+        let mut geo = VertexBuffers::new();
+        for (row, shop) in [&loud, &dressed].into_iter().enumerate() {
+            for (i, (_, d)) in poses.iter().enumerate() {
+                let cam = Camera::new(1.0 / 8.0, crate::scene::horizon(0.0));
+                let start = geo.vertices.len();
+                d.draw(&mut geo, &cam, 1.0, shop);
+                let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+                for v in &geo.vertices[start..] { for j in 0..2 { lo[j] = lo[j].min(v.pos[j]); hi[j] = hi[j].max(v.pos[j]); } }
+                let cw = 2.0 * a / n;
+                let k = (0.9 * cw / (hi[0] - lo[0]).max(1e-4)).min(0.9 / (hi[1] - lo[1]).max(1e-4));
+                let (cx, cy) = (-a + cw * (i as f32 + 0.5), 0.5 - row as f32);
+                for v in &mut geo.vertices[start..] { v.pos = [(cx + (v.pos[0] - 0.5 * (lo[0] + hi[0])) * k) / a, cy + (v.pos[1] - 0.5 * (lo[1] + hi[1])) * k]; }
+            }
+        }
+        std::fs::create_dir_all("out").unwrap();
+        crate::mirror::save_png("out/deer_numbers.png", &crate::mirror::raster(&geo, w, h, 2, crate::gpu::CLEAR_RGB), w, h).unwrap();
+        eprintln!("out/deer_numbers.png: {}", poses.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" "));
+    }
 
     #[test]
     fn a_running_deer_flings_its_legs_and_a_standing_one_settles() {
@@ -566,7 +628,7 @@ mod tests {
             for _ in 0..(45 + 13 * n) { d.step(1.0 / 60.0); }
             all.push(d);
         }
-        for d in &all { d.draw(&mut geo, &cam, a); }
+        for d in &all { d.draw(&mut geo, &cam, a, PaintShop::stock_ref()); }
         save_png("/home/claude/out/deer.png", &raster(&geo, w, h, 2, crate::gpu::CLEAR_RGB), w, h).unwrap();
     }
 }

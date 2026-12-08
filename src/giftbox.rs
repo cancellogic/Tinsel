@@ -14,6 +14,7 @@ use crate::camera::Camera;
 use crate::draw::{GpuVertex, VertexBuffers};
 use crate::fabric::Cloth;
 use crate::ground::{far_snow, haze};
+use crate::livery::{pack_fx, part_tag, GiftBoxPart as G, PaintShop, Part};
 use crate::penguin::{fan, Kit, INK};
 use crate::sim::{Rng, Vec2};
 
@@ -83,8 +84,14 @@ pub struct GiftBox {
     pub seed: u32,
 }
 
-const PAPERS: [[f32; 3]; 3] = [[0.55, 0.55, 0.52], [0.5, 0.4, 0.27], [0.56, 0.54, 0.48]]; // white card, kraft, off-white
-const PRINTS: [[f32; 3]; 5] = [[0.1, 0.25, 0.5], [0.5, 0.08, 0.06], [0.06, 0.32, 0.12], [0.08, 0.08, 0.1], [0.5, 0.36, 0.05]];
+/// How much finer a box's paper takes a pattern than a body does (wrapping paper prints small: at a body's
+/// scale a box would wear two checks of gingham).
+const WRAP_FINE: f32 = 4.0;
+/// The dark inside of an opened box (no part of its paper).
+const INSIDE: [f32; 3] = [0.12, 0.1, 0.08];
+// a box's paper and print are its parts (livery.rs: GiftBoxPart), each box rolling its own from these until finished
+pub(crate) const PAPERS: [[f32; 3]; 3] = [[0.55, 0.55, 0.52], [0.5, 0.4, 0.27], [0.56, 0.54, 0.48]]; // white card, kraft, off-white
+pub(crate) const PRINTS: [[f32; 3]; 5] = [[0.1, 0.25, 0.5], [0.5, 0.08, 0.06], [0.06, 0.32, 0.12], [0.08, 0.08, 0.1], [0.5, 0.36, 0.05]];
 
 impl GiftBox {
     pub fn new(id: u64, at: Vec2, lift: f32, inside: Inside, tree: Option<u64>, rng: &mut Rng) -> GiftBox {
@@ -105,7 +112,7 @@ impl GiftBox {
     // thin printed band and a little logo block. Whatever's inside, opened
     // and not yet taken, rises out of it as it pops (a paper icon); `hold`
     // draws it at a carrier's hands instead.
-    pub fn draw(&self, geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32, now: f32, hold: Option<[f32; 3]>) {
+    pub fn draw(&self, geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32, now: f32, hold: Option<[f32; 3]>, shop: &PaintShop) {
         let (cx, base, cz) = match hold { Some(h) => (h[0], h[1], h[2]), None => (self.at.x, self.lift, self.at.y) };
         let (w, hgt, d) = (0.2 * self.size, 0.13 * self.size, 0.13 * self.size);
         let mut lot = Rng::new(self.seed as u64);
@@ -122,31 +129,59 @@ impl GiftBox {
         let hz = haze(cz) * 0.9;
         let far = far_snow();
         let col = |rgb: [f32; 3], k: f32| [rgb[0] * k * (1.0 - hz) + far[0] * hz, rgb[1] * k * (1.0 - hz) + far[1] * hz, rgb[2] * k * (1.0 - hz) + far[2] * hz, 1.0];
-        let face = |geo: &mut VertexBuffers<GpuVertex, u32>, q: [usize; 4], rgb: [f32; 3], k: f32| {
-            let pts: Vec<Vec2> = q.iter().map(|&i| s[i]).collect();
-            let m = pts.iter().fold(Vec2::new(0.0, 0.0), |a, p| a.add(*p)).scale(0.25);
+        // roadmap: a patch of a part (the paper or the print): flat in the part's
+        // ink (this box's own roll where nobody's finished boxes), or its cloth
+        // over that, its uvs from `local` (the patch's corners flat on its own
+        // face, in world units, so a pattern lies square on each face and is
+        // the same size on every box); tagged with the part, carrying its effect
+        let patch = |geo: &mut VertexBuffers<GpuVertex, u32>, pts: &[Vec2], local: &[Vec2], part: G, rolled: [f32; 3], k: f32| {
+            let v0 = geo.vertices.len();
+            let p = Part::from(part);
+            fan(geo, aspect, pts, col(shop.ink(p, rolled), k));
+            if let Some(f) = shop.get(p).filter(|f| f.cloth.spec.weave != crate::fabric::Weave::Plain) {
+                for l in &f.cloth.layers {
+                    let uvs: Vec<[f32; 2]> = local.iter().map(|q| crate::fabric::Cloth::uv(l, q.scale(WRAP_FINE))).collect();
+                    let c = col([l.ink[0], l.ink[1], l.ink[2]], k);
+                    crate::puppet::fan_uv(geo, aspect, pts, &uvs, [c[0], c[1], c[2], l.ink[3]], l.code);
+                }
+            }
+            crate::puppet::finish_fx(geo, aspect, pts, local, shop.get(p), None, k, &col); // (its cells in world units: no WRAP_FINE)
+            let fx = part_tag(pack_fx(shop.get(p).and_then(|f| f.over)), p.k);
+            for v in &mut geo.vertices[v0..] { v.fx = fx; }
+        };
+        let rim = |geo: &mut VertexBuffers<GpuVertex, u32>, pts: &[Vec2]| {
+            let m = pts.iter().fold(Vec2::new(0.0, 0.0), |a, p| a.add(*p)).scale(1.0 / pts.len() as f32);
             let ink: Vec<Vec2> = pts.iter().map(|p| { let d = p.sub(m); if d.len() > 1e-6 { p.add(d.norm().scale(0.0035)) } else { *p } }).collect();
             fan(geo, aspect, &ink, col(INK, 1.0));
-            fan(geo, aspect, &pts, col(rgb, k));
         };
-        // the side toward the camera's middle
+        let sq = |a: f32, b: f32| [Vec2::new(0.0, 0.0), Vec2::new(a, 0.0), Vec2::new(a, b), Vec2::new(0.0, b)];
+        let face = |geo: &mut VertexBuffers<GpuVertex, u32>, q: [usize; 4], local: [Vec2; 4], k: f32| {
+            let pts: Vec<Vec2> = q.iter().map(|&i| s[i]).collect();
+            rim(geo, &pts);
+            patch(geo, &pts, &local, G::Paper, self.paper, k);
+        };
+        // the side toward the camera's middle (its corners: bottom front, top front, top back, bottom back)
         let side = if cx > cam.x { [0, 2, 6, 4] } else { [1, 3, 7, 5] };
-        face(geo, side, self.paper, 0.72);
+        face(geo, side, [Vec2::new(0.0, 0.0), Vec2::new(0.0, hgt), Vec2::new(d, hgt), Vec2::new(d, 0.0)], 0.72);
         let open = self.opened.is_some();
         if open {
-            face(geo, [2, 3, 7, 6], [0.12, 0.1, 0.08], 1.0); // the dark inside
+            // the dark inside: no part of the paper
+            let pts: Vec<Vec2> = [2, 3, 7, 6].iter().map(|&i| s[i]).collect();
+            rim(geo, &pts);
+            fan(geo, aspect, &pts, col(INSIDE, 1.0));
         } else {
-            face(geo, [2, 3, 7, 6], self.paper, 1.08);
+            face(geo, [2, 3, 7, 6], sq(w, d), 1.08);
         }
-        face(geo, [0, 1, 3, 2], self.paper, 0.92);
+        face(geo, [0, 1, 3, 2], sq(w, hgt), 0.92);
         // the print: a thin band across the front and a logo block
         let lerp = |a: Vec2, b: Vec2, t: f32| a.add(b.sub(a).scale(t));
         let band = |t0: f32, t1: f32| [lerp(s[0], s[2], t0), lerp(s[1], s[3], t0), lerp(s[1], s[3], t1), lerp(s[0], s[2], t1)];
-        fan(geo, aspect, &band(0.58, 0.68), col(self.print, 1.0));
+        let flat = |x0: f32, x1: f32, y0: f32, y1: f32| [Vec2::new(x0 * w, y0 * hgt), Vec2::new(x1 * w, y0 * hgt), Vec2::new(x1 * w, y1 * hgt), Vec2::new(x0 * w, y1 * hgt)];
+        patch(geo, &band(0.58, 0.68), &flat(0.0, 1.0, 0.58, 0.68), G::Print, self.print, 1.0);
         let l0 = lerp(s[0], s[1], 0.12);
         let l1 = lerp(s[0], s[1], 0.32);
         let up = s[2].sub(s[0]);
-        fan(geo, aspect, &[l0.add(up.scale(0.18)), l1.add(up.scale(0.18)), l1.add(up.scale(0.42)), l0.add(up.scale(0.42))], col(self.print, 0.8));
+        patch(geo, &[l0.add(up.scale(0.18)), l1.add(up.scale(0.18)), l1.add(up.scale(0.42)), l0.add(up.scale(0.42))], &flat(0.12, 0.32, 0.18, 0.42), G::Print, self.print, 0.8);
         // opened: two flaps standing up off the sides of the top
         if open {
             let pop = ((now - self.opened.unwrap_or(now)) / 0.35).clamp(0.0, 1.0);
@@ -154,7 +189,7 @@ impl GiftBox {
             let out = s[1].sub(s[0]).scale(0.18 * pop);
             for (a, b, o) in [(2, 6, out.scale(-1.0)), (3, 7, out)] {
                 let q = [s[a], s[b], s[b].add(rise).add(o), s[a].add(rise).add(o)];
-                fan(geo, aspect, &q, col(self.paper, 0.85));
+                patch(geo, &q, &sq(d, 0.75 * hgt * pop), G::Paper, self.paper, 0.85);
             }
             if !self.taken {
                 // what's inside, risen out of it
@@ -162,7 +197,7 @@ impl GiftBox {
                 let Some(u) = cam.project(cx, base + 1.0, cz) else { return };
                 let unit = (u.y - s[0].y).abs() * 0.3 * self.size;
                 let lifted = top.add(Vec2::new(0.0, unit * 0.25 * pop));
-                let mut k = Kit { geo, c: lifted, unit, dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz, far, fade: 1.0, h: 0.3, over: 0.0, pass: 0 };
+                let mut k = Kit { shop: crate::livery::PaintShop::stock_ref(), geo, c: lifted, unit, dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz, far, fade: 1.0, h: 0.3, over: 0.0, pass: 0 };
                 draw_inside(&mut k, &self.inside, now);
             }
         }
@@ -286,5 +321,79 @@ pub fn draw_horn(k: &mut Kit, h: Horn, at: Vec2, s: f32, now: f32) {
             let tap = (now * 7.0).sin().max(0.0) * 0.08;
             k.poly(&[v(0.3 + tap, 0.0), v(0.5 + tap, 0.25), v(0.52 + tap, 0.24), v(0.32 + tap, -0.01)], SILVER, 0.8);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::livery::numbers;
+    type Draw = Box<dyn Fn(&mut VertexBuffers<GpuVertex, u32>, &PaintShop)>;
+
+    // roadmap: every way a box is drawn: each paper with each print, closed,
+    // to the camera's left and right (so each side face shows), then opened
+    // (flaps up, its gift risen) and carried in someone's hands. Close (z 1.5)
+    // so no haze mixes in.
+    fn every_pose() -> Vec<(String, Draw)> {
+        let cam = Camera::new(1.0 / 8.0, crate::scene::horizon(0.0));
+        let mut rng = Rng::new(31);
+        let mut out: Vec<(String, Draw)> = Vec::new();
+        for (pi, paper) in PAPERS.iter().enumerate() {
+            for (qi, print) in PRINTS.iter().enumerate() {
+                let x = if (pi + qi) % 2 == 0 { -0.4 } else { 0.4 };
+                let mut b = GiftBox::new(1, Vec2::new(x, 1.5), 0.0, Inside::Empty, None, &mut rng);
+                b.paper = *paper;
+                b.print = *print;
+                out.push((format!("closed_{pi}{qi}"), Box::new(move |g: &mut VertexBuffers<GpuVertex, u32>, s: &PaintShop| b.draw(g, &cam, 16.0 / 9.0, 2.0, None, s))));
+            }
+        }
+        let mut b = GiftBox::new(2, Vec2::new(0.3, 1.5), 0.0, Inside::Chocolate, None, &mut rng);
+        b.opened = Some(0.0);
+        out.push(("opened".into(), Box::new(move |g: &mut VertexBuffers<GpuVertex, u32>, s: &PaintShop| b.draw(g, &cam, 16.0 / 9.0, 2.0, None, s))));
+        let b = GiftBox::new(3, Vec2::new(0.0, 4.0), 0.0, Inside::Empty, None, &mut rng);
+        out.push(("carried".into(), Box::new(move |g: &mut VertexBuffers<GpuVertex, u32>, s: &PaintShop| b.draw(g, &cam, 16.0 / 9.0, 2.0, Some([-0.3, 0.4, 1.5]), s))));
+        out
+    }
+
+    #[test]
+    fn every_part_is_named_in_every_pose_paint_by_numbers() {
+        let poses = every_pose();
+        let refs: Vec<(String, &dyn Fn(&mut VertexBuffers<GpuVertex, u32>, &PaintShop))> = poses.iter().map(|(n, f)| (n.clone(), f.as_ref() as &dyn Fn(&mut _, &_))).collect();
+        let rolls: Vec<[f32; 3]> = PAPERS.iter().chain(PRINTS.iter()).copied().collect();
+        numbers::check_with(crate::livery::Species::GiftBox, &refs, &rolls);
+    }
+
+    // roadmap: the contact sheet: a few boxes loud (top) and dressed (bottom:
+    // red-and-gold candy-stripe paper with a gold print), to out/box_numbers.png.
+    // cargo test --release mirror_box_numbers -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn mirror_box_numbers() {
+        use crate::fabric::{Spec, Weave};
+        use crate::livery::Finish;
+        let loud = numbers::loud(crate::livery::Species::GiftBox);
+        let mut dressed = PaintShop::stock();
+        dressed.set(G::Paper, Finish::with(Cloth::from_spec(Spec::new(Weave::Stripes, &[[0.52, 0.06, 0.07], [0.58, 0.48, 0.16]])), None));
+        dressed.set(G::Print, Finish::plain([0.58, 0.48, 0.16]));
+        let poses: Vec<(String, Draw)> = every_pose().into_iter().enumerate().filter(|(i, _)| i % 3 == 0 || *i >= 15).map(|(_, p)| p).collect();
+        let n = poses.len() as f32;
+        let (w, h) = (1800usize, 360usize);
+        let a = w as f32 / h as f32;
+        let mut geo = VertexBuffers::new();
+        for (row, shop) in [&loud, &dressed].into_iter().enumerate() {
+            for (i, (_, draw)) in poses.iter().enumerate() {
+                let start = geo.vertices.len();
+                draw(&mut geo, shop);
+                let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+                for v in &geo.vertices[start..] { for j in 0..2 { lo[j] = lo[j].min(v.pos[j]); hi[j] = hi[j].max(v.pos[j]); } }
+                let cw = 2.0 * a / n;
+                let k = (0.8 * cw / ((hi[0] - lo[0]) * 16.0 / 9.0).max(1e-4)).min(0.8 / (hi[1] - lo[1]).max(1e-4));
+                let (cx, cy) = (-a + cw * (i as f32 + 0.5), 0.5 - row as f32);
+                for v in &mut geo.vertices[start..] { v.pos = [(cx + (v.pos[0] - 0.5 * (lo[0] + hi[0])) * 16.0 / 9.0 * k) / a, cy + (v.pos[1] - 0.5 * (lo[1] + hi[1])) * k]; }
+            }
+        }
+        std::fs::create_dir_all("out").unwrap();
+        crate::mirror::save_png("out/box_numbers.png", &crate::mirror::raster(&geo, w, h, 2, crate::gpu::CLEAR_RGB), w, h).unwrap();
+        eprintln!("out/box_numbers.png: {}", poses.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" "));
     }
 }

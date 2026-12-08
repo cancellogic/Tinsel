@@ -17,6 +17,7 @@ use crate::draw::{GpuVertex, VertexBuffers};
 use crate::ground::{far_snow, haze};
 use crate::sim::{Rng, Vec2};
 use crate::fabric::Cloth;
+use crate::livery::{pack_fx, part_tag, PaintShop, Part, PenguinPart};
 use crate::puppet::{band, band_uv, fan_uv};
 use crate::wear::{plans, Garment, Kind, Owner, Place, Tails, Worn};
 use std::f32::consts::{PI, TAU};
@@ -30,12 +31,8 @@ const FLIP_K: f32 = 40.0;       // the flippers' springs (1/s^2)...
 const FLIP_DAMP: f32 = 4.0;     // ...and damping: they flop and wobble
 const WADDLE_HZ: f32 = 2.6;     // steps a second at a waddle
 
-const BLACK: [f32; 3] = [0.03, 0.035, 0.05];
-const BELLY: [f32; 3] = [0.52, 0.53, 0.56];
-const BEAK: [f32; 3] = [0.56, 0.26, 0.04];
-const PATCH: [f32; 3] = [0.58, 0.42, 0.06];
-const FEET: [f32; 3] = [0.55, 0.28, 0.05];
-const BRASS: [f32; 3] = [0.58, 0.42, 0.12];
+// its colours are its parts' (livery.rs: PenguinPart, stock as they always were); the eye's pale rim is no part of it
+const EYE_RIM: [f32; 3] = [0.53, 0.54, 0.58]; // a hair cooler than the belly's stock, so a test can tell a rim from a belly
 const LOOT: [[f32; 3]; 4] = [[0.58, 0.14, 0.06], [0.1, 0.3, 0.5], [0.55, 0.42, 0.08], [0.58, 0.29, 0.26]]; // hoarded baubles
 pub(crate) const INK: [f32; 3] = [0.01, 0.01, 0.015];
 
@@ -207,13 +204,13 @@ impl Penguin {
         if over > 0.0 { (Pose { belly: false, view: View::Side, dir: pose.dir }, 1.0, 1.0, over) } else { (pose, sx, sy, over) }
     }
 
-    pub fn draw(&self, geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32) {
+    pub fn draw(&self, geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32, shop: &PaintShop) {
         let Some(c) = cam.project(self.at.x, self.lift, self.at.y) else { return };
         let Some(u) = cam.project(self.at.x, self.lift + 1.0, self.at.y) else { return };
         let per_world = (u.y - c.y).abs();
         let unit = per_world * self.h;
         let (pose, sx, sy, over) = self.frame();
-        let mut k = Kit { geo, c, unit, dir: pose.dir, sx, sy, aspect, hz: haze(self.at.y) * 0.9, far: far_snow(), fade: self.fade, h: self.h, over, pass: 0 };
+        let mut k = Kit { shop, geo, c, unit, dir: pose.dir, sx, sy, aspect, hz: haze(self.at.y) * 0.9, far: far_snow(), fade: self.fade, h: self.h, over, pass: 0 };
         let g = self.gaze_side(pose);
         let tails_front = pose.neck_toward_us();
         let spray_behind = matches!(pose.view, View::Front | View::FrontQ);
@@ -334,7 +331,7 @@ impl Penguin {
         }
         let v = rest.rot(up * lift).scale(len);
         let rot = (-v.x).atan2(v.y);
-        k.oval(shoulder.add(v.scale(0.5)), 0.05, 0.5 * len, rot, BLACK, shade);
+        k.oval_part(shoulder.add(v.scale(0.5)), 0.05, 0.5 * len, rot, PenguinPart::Flippers, shade);
         let place = if which == 0 { Place::FlipperL } else { Place::FlipperR };
         if let Some(gm) = self.worn.get(place) { k.oval_cloth(shoulder.add(v.scale(0.9)), 0.06, 0.07, rot, &gm.cloth, 0.95 * shade); }
     }
@@ -343,7 +340,7 @@ impl Penguin {
         for (j, place) in [Place::FootL, Place::FootR].into_iter().enumerate() {
             match self.worn.get(place) {
                 Some(gm) => k.oval_cloth(at[j], rx * 1.1, ry * 1.2, rot[j], &gm.cloth, 0.95),
-                None => k.oval(at[j], rx, ry, rot[j], FEET, 0.95),
+                None => k.oval_part(at[j], rx, ry, rot[j], PenguinPart::Feet, 0.95),
             }
         }
     }
@@ -370,7 +367,7 @@ impl Penguin {
         let along = tip.sub(root);
         let n = if along.len() > 1e-4 { along.norm() } else { Vec2::new(1.0, 0.0) };
         let across = Vec2::new(-n.y, n.x);
-        k.poly(&[root.add(across.scale(wide)), tip, root.sub(across.scale(wide * 0.85))], BEAK, 1.0);
+        k.poly_part(&[root.add(across.scale(wide)), tip, root.sub(across.scale(wide * 0.85))], PenguinPart::Beak, 1.0);
     }
 
     // roadmap: a shifty eye (user: black eyes, a white glint not always
@@ -379,7 +376,7 @@ impl Penguin {
     // whatever it has in mind (g: -1..1 in the pose's frame); with nothing in
     // mind it darts about in sudden jumps, held a beat or two each.
     fn eye(&self, k: &mut Kit, at: Vec2, r: f32, g: f32) {
-        k.dot(at, r * 1.15, BELLY, 0.9);
+        k.dot(at, r * 1.15, EYE_RIM, 0.9);
         k.dot(at, r, INK, 1.0);
         let dart = {
             let beat = (self.clock * 1.4 + self.seed as f32 * 0.37).floor();
@@ -402,28 +399,28 @@ impl Penguin {
         let lift2 = 0.03 * (-step).max(0.0);
         match pose.view {
             View::Front => {
-                k.oval(Vec2::new(0.0, 0.42 + bob), 0.24, 0.40, sway, BLACK, 1.0);
-                k.oval(Vec2::new(0.0, 0.38 + bob), 0.17, 0.32, sway, BELLY, 0.95);
+                k.oval_part(Vec2::new(0.0, 0.42 + bob), 0.24, 0.40, sway, PenguinPart::Tux, 1.0);
+                k.oval_part(Vec2::new(0.0, 0.38 + bob), 0.17, 0.32, sway, PenguinPart::Belly, 0.95);
                 self.feet(k, [Vec2::new(-0.09, 0.025 + lift), Vec2::new(0.09, 0.025 + lift2)], 0.07, 0.03, [0.0; 2]);
                 let head = Vec2::new(0.0, 0.84 + bob);
-                k.oval(head, 0.15, 0.14, 0.0, BLACK, 1.0);
-                for s in [-1.0f32, 1.0] { k.oval(head.add(Vec2::new(s * 0.075, -0.03)), 0.04, 0.03, 0.0, PATCH, 1.0); self.eye(k, head.add(Vec2::new(s * 0.06, 0.03)), 0.026, g); }
+                k.oval_part(head, 0.15, 0.14, 0.0, PenguinPart::Tux, 1.0);
+                for s in [-1.0f32, 1.0] { k.oval_part(head.add(Vec2::new(s * 0.075, -0.03)), 0.04, 0.03, 0.0, PenguinPart::Cheeks, 1.0); self.eye(k, head.add(Vec2::new(s * 0.06, 0.03)), 0.026, g); }
                 let gx = 0.035 * g;
                 self.beak(k, head.add(Vec2::new(gx * 0.5, -0.01)), head.add(Vec2::new(gx, -0.1)), 0.035);
                 self.scarf_band(k, Vec2::new(0.0, 0.70 + bob), 0.2, 0.04, 0.0, Some(Vec2::new(0.07, 0.69 + bob)));
                 self.hat(k, head.add(Vec2::new(0.0, 0.11)), Vec2::new(0.0, 1.0), 0.26, 0.12);
                 self.flipper(k, Vec2::new(-0.21, 0.62 + bob), down, 1.0, fl(0, -1.0), 0.3, 0, 1.0, false);
                 self.flipper(k, Vec2::new(0.21, 0.62 + bob), down, 1.0, fl(1, 1.0), 0.3, 1, 1.0, true);
-                for s in [-1.0f32, 1.0] { k.dot(Vec2::new(s * 0.2, 0.62 + bob), 0.018, BRASS, 1.0); }
+                for s in [-1.0f32, 1.0] { k.dot_part(Vec2::new(s * 0.2, 0.62 + bob), 0.018, PenguinPart::Studs, 1.0); }
             }
             View::FrontQ => {
                 self.flipper(k, Vec2::new(-0.17, 0.63 + bob), down, 1.0, fl(0, -1.0), 0.28, 0, 0.75, false);
-                k.oval(Vec2::new(0.0, 0.42 + bob), 0.23, 0.40, sway, BLACK, 1.0);
-                k.oval(Vec2::new(0.05, 0.38 + bob), 0.14, 0.32, sway, BELLY, 0.95);
+                k.oval_part(Vec2::new(0.0, 0.42 + bob), 0.23, 0.40, sway, PenguinPart::Tux, 1.0);
+                k.oval_part(Vec2::new(0.05, 0.38 + bob), 0.14, 0.32, sway, PenguinPart::Belly, 0.95);
                 self.feet(k, [Vec2::new(-0.04, 0.025 + lift), Vec2::new(0.11, 0.022 + lift2)], 0.08, 0.03, [0.0; 2]);
                 let head = Vec2::new(0.03, 0.84 + bob);
-                k.oval(head, 0.145, 0.14, 0.0, BLACK, 1.0);
-                k.oval(head.add(Vec2::new(0.06, -0.03)), 0.05, 0.035, 0.0, PATCH, 1.0);
+                k.oval_part(head, 0.145, 0.14, 0.0, PenguinPart::Tux, 1.0);
+                k.oval_part(head.add(Vec2::new(0.06, -0.03)), 0.05, 0.035, 0.0, PenguinPart::Cheeks, 1.0);
                 self.eye(k, head.add(Vec2::new(-0.03, 0.035)), 0.02, g);
                 self.eye(k, head.add(Vec2::new(0.07, 0.035)), 0.026, g);
                 let gy = -0.02 * g.abs();
@@ -431,52 +428,52 @@ impl Penguin {
                 self.scarf_band(k, Vec2::new(0.02, 0.70 + bob), 0.19, 0.04, 0.0, Some(Vec2::new(0.1, 0.69 + bob)));
                 self.hat(k, head.add(Vec2::new(0.0, 0.11)), Vec2::new(-0.1, 1.0).norm(), 0.26, 0.12);
                 self.flipper(k, Vec2::new(0.19, 0.62 + bob), down, 1.0, fl(1, 1.0), 0.3, 1, 1.0, true);
-                k.dot(Vec2::new(0.18, 0.62 + bob), 0.018, BRASS, 1.0);
+                k.dot_part(Vec2::new(0.18, 0.62 + bob), 0.018, PenguinPart::Studs, 1.0);
             }
             View::Side => {
                 self.flipper(k, Vec2::new(0.02, 0.65 + bob), down, 1.0, -0.1 - 0.5 * self.flip[0] + sway, 0.27, 0, 0.7, false);
-                k.oval(Vec2::new(-0.01, 0.42 + bob), 0.19, 0.40, sway, BLACK, 1.0);
-                k.oval(Vec2::new(0.08, 0.38 + bob), 0.10, 0.31, sway, BELLY, 0.95);
-                k.poly(&[Vec2::new(-0.14, 0.12), Vec2::new(-0.27, 0.03), Vec2::new(-0.11, 0.05)], BLACK, 1.0);
+                k.oval_part(Vec2::new(-0.01, 0.42 + bob), 0.19, 0.40, sway, PenguinPart::Tux, 1.0);
+                k.oval_part(Vec2::new(0.08, 0.38 + bob), 0.10, 0.31, sway, PenguinPart::Belly, 0.95);
+                k.poly_part(&[Vec2::new(-0.14, 0.12), Vec2::new(-0.27, 0.03), Vec2::new(-0.11, 0.05)], PenguinPart::Tux, 1.0);
                 self.feet(k, [Vec2::new(0.04, 0.022 + lift), Vec2::new(0.09, 0.02 + lift2)], 0.09, 0.03, [0.0; 2]);
                 let head = Vec2::new(0.04, 0.84 + bob);
-                k.oval(head, 0.14, 0.135, 0.0, BLACK, 1.0);
-                k.oval(head.add(Vec2::new(0.06, -0.025)), 0.045, 0.03, 0.0, PATCH, 1.0);
+                k.oval_part(head, 0.14, 0.135, 0.0, PenguinPart::Tux, 1.0);
+                k.oval_part(head.add(Vec2::new(0.06, -0.025)), 0.045, 0.03, 0.0, PenguinPart::Cheeks, 1.0);
                 self.eye(k, head.add(Vec2::new(0.06, 0.035)), 0.026, g);
                 let reach = 0.12 * (1.0 - 0.5 * (-g).max(0.0));
                 self.beak(k, head.add(Vec2::new(0.11, -0.01)), head.add(Vec2::new(0.11 + reach, -0.04 + 0.03 * g.max(0.0))), 0.03);
                 self.scarf_band(k, Vec2::new(0.0, 0.70 + bob), 0.16, 0.04, 0.0, Some(Vec2::new(0.13, 0.69 + bob)));
                 self.hat(k, head.add(Vec2::new(-0.02, 0.11)), Vec2::new(-0.25, 1.0).norm(), 0.25, 0.11);
                 self.flipper(k, Vec2::new(-0.03, 0.64 + bob), down, 1.0, 0.1 + 0.6 * self.flip[1] + sway, 0.3, 1, 1.0, true);
-                k.dot(Vec2::new(-0.03, 0.64 + bob), 0.018, BRASS, 1.0);
+                k.dot_part(Vec2::new(-0.03, 0.64 + bob), 0.018, PenguinPart::Studs, 1.0);
             }
             View::BackQ => {
                 // the beak peeks past its head when it has something in mind that way
                 let head = Vec2::new(-0.01, 0.84 + bob);
                 if g > -0.25 { self.beak(k, head.add(Vec2::new(0.08, -0.02)), head.add(Vec2::new(0.2 + 0.03 * g, -0.04)), 0.028); }
                 self.flipper(k, Vec2::new(0.17, 0.63 + bob), down, 1.0, fl(1, 1.0), 0.28, 1, 0.75, false);
-                k.oval(Vec2::new(0.1, 0.38 + bob), 0.13, 0.31, sway, BELLY, 0.9);
-                k.oval(Vec2::new(-0.03, 0.42 + bob), 0.22, 0.40, sway, BLACK, 1.0);
-                k.poly(&[Vec2::new(-0.1, 0.1), Vec2::new(-0.13, -0.01), Vec2::new(0.0, 0.07)], BLACK, 1.0);
+                k.oval_part(Vec2::new(0.1, 0.38 + bob), 0.13, 0.31, sway, PenguinPart::Belly, 0.9);
+                k.oval_part(Vec2::new(-0.03, 0.42 + bob), 0.22, 0.40, sway, PenguinPart::Tux, 1.0);
+                k.poly_part(&[Vec2::new(-0.1, 0.1), Vec2::new(-0.13, -0.01), Vec2::new(0.0, 0.07)], PenguinPart::Tux, 1.0);
                 self.feet(k, [Vec2::new(-0.08, 0.02 + lift), Vec2::new(0.06, 0.02 + lift2)], 0.05, 0.028, [0.0; 2]);
-                k.oval(head, 0.145, 0.14, 0.0, BLACK, 1.0);
+                k.oval_part(head, 0.145, 0.14, 0.0, PenguinPart::Tux, 1.0);
                 self.scarf_band(k, Vec2::new(-0.02, 0.70 + bob), 0.19, 0.04, 0.0, None);
                 self.hat(k, head.add(Vec2::new(0.0, 0.11)), Vec2::new(0.1, 1.0).norm(), 0.26, 0.12);
                 self.flipper(k, Vec2::new(-0.21, 0.62 + bob), down, 1.0, fl(0, -1.0), 0.3, 0, 1.0, true);
-                k.dot(Vec2::new(-0.2, 0.62 + bob), 0.018, BRASS, 1.0);
+                k.dot_part(Vec2::new(-0.2, 0.62 + bob), 0.018, PenguinPart::Studs, 1.0);
             }
             View::Back => {
                 let head = Vec2::new(0.0, 0.84 + bob);
                 if g.abs() > 0.25 { let s = g.signum(); self.beak(k, head.add(Vec2::new(s * 0.09, -0.02)), head.add(Vec2::new(s * (0.19 + 0.03 * g.abs()), -0.04)), 0.028); }
-                k.oval(Vec2::new(0.0, 0.42 + bob), 0.24, 0.40, sway, BLACK, 1.0);
-                k.poly(&[Vec2::new(-0.05, 0.1), Vec2::new(0.0, -0.01), Vec2::new(0.05, 0.1)], BLACK, 1.0);
+                k.oval_part(Vec2::new(0.0, 0.42 + bob), 0.24, 0.40, sway, PenguinPart::Tux, 1.0);
+                k.poly_part(&[Vec2::new(-0.05, 0.1), Vec2::new(0.0, -0.01), Vec2::new(0.05, 0.1)], PenguinPart::Tux, 1.0);
                 self.feet(k, [Vec2::new(-0.08, 0.02 + lift), Vec2::new(0.08, 0.02 + lift2)], 0.05, 0.028, [0.0; 2]);
-                k.oval(head, 0.15, 0.14, 0.0, BLACK, 1.0);
+                k.oval_part(head, 0.15, 0.14, 0.0, PenguinPart::Tux, 1.0);
                 self.scarf_band(k, Vec2::new(0.0, 0.70 + bob), 0.2, 0.04, 0.0, None);
                 self.hat(k, head.add(Vec2::new(0.0, 0.11)), Vec2::new(0.0, 1.0), 0.26, 0.12);
                 self.flipper(k, Vec2::new(-0.21, 0.62 + bob), down, 1.0, fl(0, -1.0), 0.3, 0, 1.0, false);
                 self.flipper(k, Vec2::new(0.21, 0.62 + bob), down, 1.0, fl(1, 1.0), 0.3, 1, 1.0, true);
-                for s in [-1.0f32, 1.0] { k.dot(Vec2::new(s * 0.2, 0.62 + bob), 0.018, BRASS, 1.0); }
+                for s in [-1.0f32, 1.0] { k.dot_part(Vec2::new(s * 0.2, 0.62 + bob), 0.018, PenguinPart::Studs, 1.0); }
             }
         }
     }
@@ -494,46 +491,46 @@ impl Penguin {
                 let back = Vec2::new(-1.0, 0.0);
                 self.flipper(k, Vec2::new(0.2, 0.27), back, -1.0, lift(0) + 0.05, 0.28, 0, 0.7, false);
                 self.feet(k, [Vec2::new(-0.43, 0.12), Vec2::new(-0.41, 0.07)], 0.03, 0.065, [0.3, -0.2]);
-                k.poly(&[Vec2::new(-0.38, 0.2), Vec2::new(-0.5, 0.24), Vec2::new(-0.38, 0.14)], BLACK, 1.0);
-                k.oval(Vec2::new(0.0, 0.19), 0.42, 0.17, 0.0, BLACK, 1.0);
-                k.oval(Vec2::new(0.03, 0.09), 0.37, 0.085, 0.0, BELLY, 0.95);
+                k.poly_part(&[Vec2::new(-0.38, 0.2), Vec2::new(-0.5, 0.24), Vec2::new(-0.38, 0.14)], PenguinPart::Tux, 1.0);
+                k.oval_part(Vec2::new(0.0, 0.19), 0.42, 0.17, 0.0, PenguinPart::Tux, 1.0);
+                k.oval_part(Vec2::new(0.03, 0.09), 0.37, 0.085, 0.0, PenguinPart::Belly, 0.95);
                 self.scarf_band(k, Vec2::new(0.31, 0.2), 0.04, 0.14, 0.0, None);
                 let head = Vec2::new(0.43, 0.2);
-                k.oval(head, 0.13, 0.125, 0.0, BLACK, 1.0);
-                k.oval(head.add(Vec2::new(0.04, -0.035)), 0.04, 0.03, 0.0, PATCH, 1.0);
+                k.oval_part(head, 0.13, 0.125, 0.0, PenguinPart::Tux, 1.0);
+                k.oval_part(head.add(Vec2::new(0.04, -0.035)), 0.04, 0.03, 0.0, PenguinPart::Cheeks, 1.0);
                 self.eye(k, head.add(Vec2::new(0.04, 0.03)), 0.024, g);
                 self.beak(k, head.add(Vec2::new(0.1, -0.01)), head.add(Vec2::new(0.1 + 0.13 * (1.0 - 0.5 * (-g).max(0.0)), -0.02 + 0.03 * g)), 0.028);
                 self.hat(k, head.add(Vec2::new(0.02, 0.1)), Vec2::new(0.55, 0.85).norm(), 0.22, 0.1);
                 self.flipper(k, Vec2::new(0.18, 0.22), back, -1.0, lift(1), 0.3, 1, 1.0, true);
-                k.dot(Vec2::new(0.18, 0.22), 0.018, BRASS, 1.0);
+                k.dot_part(Vec2::new(0.18, 0.22), 0.018, PenguinPart::Studs, 1.0);
             }
             View::Front => {
                 // feet: rarely in view, a heel or two past its back
                 if self.flap > 0.0 { self.feet(k, [Vec2::new(-0.05, 0.43), Vec2::new(0.05, 0.43)], 0.03, 0.025, [0.0; 2]); }
-                k.oval(Vec2::new(0.0, 0.30), 0.2, 0.13, 0.0, BLACK, 1.0);
+                k.oval_part(Vec2::new(0.0, 0.30), 0.2, 0.13, 0.0, PenguinPart::Tux, 1.0);
                 self.flipper(k, Vec2::new(-0.15, 0.25), Vec2::new(-1.0, 0.0), -1.0, lift(0), 0.26, 0, 1.0, false);
                 self.flipper(k, Vec2::new(0.15, 0.25), Vec2::new(1.0, 0.0), 1.0, lift(1), 0.26, 1, 1.0, true);
                 self.scarf_band(k, Vec2::new(0.0, 0.24), 0.15, 0.035, 0.0, None);
                 let head = Vec2::new(0.0, 0.14);
-                k.oval(head, 0.15, 0.135, 0.0, BLACK, 1.0);
-                for s in [-1.0f32, 1.0] { k.oval(head.add(Vec2::new(s * 0.08, -0.03)), 0.04, 0.03, 0.0, PATCH, 1.0); self.eye(k, head.add(Vec2::new(s * 0.06, 0.035)), 0.024, g); }
+                k.oval_part(head, 0.15, 0.135, 0.0, PenguinPart::Tux, 1.0);
+                for s in [-1.0f32, 1.0] { k.oval_part(head.add(Vec2::new(s * 0.08, -0.03)), 0.04, 0.03, 0.0, PenguinPart::Cheeks, 1.0); self.eye(k, head.add(Vec2::new(s * 0.06, 0.035)), 0.024, g); }
                 let gx = 0.04 * g;
                 self.beak(k, head.add(Vec2::new(gx * 0.5, -0.0)), head.add(Vec2::new(gx, -0.11)), 0.035);
                 self.hat(k, head.add(Vec2::new(0.0, 0.1)), Vec2::new(0.0, 1.0), 0.2, 0.11);
-                for s in [-1.0f32, 1.0] { k.dot(Vec2::new(s * 0.15, 0.25), 0.018, BRASS, 1.0); }
+                for s in [-1.0f32, 1.0] { k.dot_part(Vec2::new(s * 0.15, 0.25), 0.018, PenguinPart::Studs, 1.0); }
             }
             View::Back => {
                 let head = Vec2::new(0.0, 0.34);
                 if g.abs() > 0.25 { let s = g.signum(); self.beak(k, head.add(Vec2::new(s * 0.08, 0.0)), head.add(Vec2::new(s * (0.19 + 0.03 * g.abs()), 0.01)), 0.026); }
-                k.oval(head, 0.12, 0.11, 0.0, BLACK, 1.0);
+                k.oval_part(head, 0.12, 0.11, 0.0, PenguinPart::Tux, 1.0);
                 self.hat(k, head.add(Vec2::new(0.0, 0.08)), Vec2::new(0.0, 1.0), 0.18, 0.1);
                 self.scarf_band(k, Vec2::new(0.0, 0.27), 0.13, 0.03, 0.0, None);
-                k.oval(Vec2::new(0.0, 0.19), 0.2, 0.13, 0.0, BLACK, 1.0);
+                k.oval_part(Vec2::new(0.0, 0.19), 0.2, 0.13, 0.0, PenguinPart::Tux, 1.0);
                 self.flipper(k, Vec2::new(-0.15, 0.2), Vec2::new(-1.0, 0.0), -1.0, lift(0), 0.26, 0, 1.0, false);
                 self.flipper(k, Vec2::new(0.15, 0.2), Vec2::new(1.0, 0.0), 1.0, lift(1), 0.26, 1, 1.0, true);
-                k.poly(&[Vec2::new(-0.04, 0.09), Vec2::new(0.0, 0.0), Vec2::new(0.04, 0.09)], BLACK, 1.0);
+                k.poly_part(&[Vec2::new(-0.04, 0.09), Vec2::new(0.0, 0.0), Vec2::new(0.04, 0.09)], PenguinPart::Tux, 1.0);
                 self.feet(k, [Vec2::new(-0.07, 0.06), Vec2::new(0.07, 0.06)], 0.045, 0.06, [0.35, -0.35]);
-                for s in [-1.0f32, 1.0] { k.dot(Vec2::new(s * 0.15, 0.2), 0.018, BRASS, 1.0); }
+                for s in [-1.0f32, 1.0] { k.dot_part(Vec2::new(s * 0.15, 0.2), 0.018, PenguinPart::Studs, 1.0); }
             }
             View::FrontQ => {
                 let a = -0.42f32;                              // its length runs down toward us, head first
@@ -541,18 +538,18 @@ impl Penguin {
                 let back = fwd.scale(-1.0);
                 self.flipper(k, Vec2::new(0.06, 0.24), back, -1.0, lift(0), 0.24, 0, 0.7, false);
                 self.feet(k, [Vec2::new(-0.33, 0.35), Vec2::new(-0.3, 0.31)], 0.03, 0.05, [0.4, 0.1]);
-                k.oval(Vec2::new(0.02, 0.15), 0.32, 0.075, a, BELLY, 0.95);
-                k.oval(Vec2::new(0.0, 0.22), 0.36, 0.14, a, BLACK, 1.0);
+                k.oval_part(Vec2::new(0.02, 0.15), 0.32, 0.075, a, PenguinPart::Belly, 0.95);
+                k.oval_part(Vec2::new(0.0, 0.22), 0.36, 0.14, a, PenguinPart::Tux, 1.0);
                 self.scarf_band(k, Vec2::new(0.23, 0.14), 0.04, 0.12, a, None);
                 let head = Vec2::new(0.31, 0.1);
-                k.oval(head, 0.13, 0.12, 0.0, BLACK, 1.0);
-                k.oval(head.add(Vec2::new(0.05, -0.035)), 0.045, 0.03, 0.0, PATCH, 1.0);
+                k.oval_part(head, 0.13, 0.12, 0.0, PenguinPart::Tux, 1.0);
+                k.oval_part(head.add(Vec2::new(0.05, -0.035)), 0.045, 0.03, 0.0, PenguinPart::Cheeks, 1.0);
                 self.eye(k, head.add(Vec2::new(-0.02, 0.04)), 0.02, g);
                 self.eye(k, head.add(Vec2::new(0.06, 0.035)), 0.024, g);
                 self.beak(k, head.add(Vec2::new(0.09, -0.03)), head.add(Vec2::new(0.2 + 0.02 * g, -0.09)), 0.028);
                 self.hat(k, head.add(Vec2::new(-0.03, 0.09)), Vec2::new(0.1, 1.0).norm(), 0.2, 0.1);
                 self.flipper(k, Vec2::new(0.12, 0.15), back, 1.0, lift(1), 0.28, 1, 1.0, true);
-                k.dot(Vec2::new(0.12, 0.15), 0.018, BRASS, 1.0);
+                k.dot_part(Vec2::new(0.12, 0.15), 0.018, PenguinPart::Studs, 1.0);
             }
             View::BackQ => {
                 let a = 0.42f32;                               // its length runs up and away, head beyond
@@ -560,15 +557,15 @@ impl Penguin {
                 let back = fwd.scale(-1.0);
                 let head = Vec2::new(0.3, 0.35);
                 if g > -0.25 { self.beak(k, head.add(Vec2::new(0.08, -0.0)), head.add(Vec2::new(0.18 + 0.03 * g, 0.04)), 0.026); }
-                k.oval(head, 0.12, 0.11, 0.0, BLACK, 1.0);
+                k.oval_part(head, 0.12, 0.11, 0.0, PenguinPart::Tux, 1.0);
                 self.hat(k, head.add(Vec2::new(0.0, 0.08)), Vec2::new(0.2, 1.0).norm(), 0.18, 0.1);
                 self.flipper(k, Vec2::new(0.2, 0.33), back, 1.0, lift(1) + 0.05, 0.24, 1, 0.7, false);
                 self.scarf_band(k, Vec2::new(0.2, 0.3), 0.04, 0.11, a, None);
-                k.oval(Vec2::new(0.0, 0.2), 0.36, 0.13, a, BLACK, 1.0);
+                k.oval_part(Vec2::new(0.0, 0.2), 0.36, 0.13, a, PenguinPart::Tux, 1.0);
                 self.flipper(k, Vec2::new(0.06, 0.15), back, -1.0, lift(0), 0.28, 0, 1.0, true);
-                k.poly(&[Vec2::new(-0.3, 0.1), Vec2::new(-0.42, 0.04), Vec2::new(-0.29, 0.04)], BLACK, 1.0);
+                k.poly_part(&[Vec2::new(-0.3, 0.1), Vec2::new(-0.42, 0.04), Vec2::new(-0.29, 0.04)], PenguinPart::Tux, 1.0);
                 self.feet(k, [Vec2::new(-0.33, 0.07), Vec2::new(-0.26, 0.04)], 0.04, 0.055, [0.6, 0.2]);
-                k.dot(Vec2::new(0.06, 0.15), 0.018, BRASS, 1.0);
+                k.dot_part(Vec2::new(0.06, 0.15), 0.018, PenguinPart::Studs, 1.0);
             }
         }
     }
@@ -696,6 +693,7 @@ pub(crate) struct Kit<'g> {
     pub c: Vec2, pub unit: f32, pub dir: f32, pub sx: f32, pub sy: f32, pub aspect: f32, pub hz: f32, pub far: [f32; 3], pub fade: f32, pub h: f32,
     pub over: f32, // 0 upright .. 1 over on its back (bowled): the pose turned a quarter about its middle and lowered
     pub pass: u8,  // 0 rim and fill as usual; 1 rims only (a silhouette pass); 2 fills only (cards run together)
+    pub shop: &'g PaintShop, // how each species' parts are finished (livery.rs); stock where nobody has painted
 }
 
 impl Kit<'_> {
@@ -749,6 +747,80 @@ impl Kit<'_> {
         if self.pass == 1 { return; }
         let col = self.col(rgb, k);
         self.fill(&Kit::ring(c, r, r, 0.0, 0.0), col);
+    }
+
+    // roadmap: a part drawn as the paint shop says. The ink rim first (as
+    // oval and poly draw it), then the fill: a part with a patterned finish
+    // is cloth (its uvs from the part's own frame, so the pattern rides with
+    // the body and mirrors with it); a plain finish, or none, is a flat fill
+    // in the shop's ink (its stock colour where nobody has painted). The
+    // finish's effect goes on the fill's vertices only, never the rim, and
+    // so does the part's tag (livery::part_tag): which part a click is on.
+    fn part_fill(&mut self, ring: &[Vec2], part: Part, k: f32) { self.part_fill_toward(ring, part, k, None) }
+    // (`toward`: a flat fill drawn part way to another colour: a reindeer's nose going black with soot)
+    fn part_fill_toward(&mut self, ring: &[Vec2], part: Part, k: f32, toward: Option<([f32; 3], f32)>) {
+        if self.pass == 1 { return; }
+        let start = self.geo.vertices.len();
+        let shop = self.shop;
+        match shop.get(part) {
+            Some(f) if f.cloth.spec.weave != crate::fabric::Weave::Plain => {
+                let base = self.col(f.cloth.base, k);
+                self.fill(ring, base);
+                let cloth = f.cloth.clone();
+                self.cloth(ring, &cloth, k);
+            }
+            _ => {
+                let ink = shop.ink(part, [0.0; 3]);
+                let ink = match toward { Some((to, t)) => [0, 1, 2].map(|i| ink[i] + (to[i] - ink[i]) * t), None => ink };
+                let col = self.col(ink, k);
+                self.fill(ring, col);
+            }
+        }
+        // its effect, a sheet over the lot (fill and weave), in the part's own frame
+        if let Some((o, base)) = shop.get(part).and_then(|f| f.over.map(|o| (o, f.cloth.base))) {
+            let (g, i) = o.effect.inks(base);
+            let (gc, ic) = (self.col([g[0], g[1], g[2]], k), self.col([i[0], i[1], i[2]], k));
+            let pts: Vec<Vec2> = ring.iter().map(|p| self.to(*p)).collect();
+            let body: Vec<Vec2> = ring.iter().map(|q| q.scale(self.h)).collect();
+            crate::puppet::fan_fx(self.geo, self.aspect, &pts, &body, o, [gc[0], gc[1], gc[2], g[3] * self.fade], [ic[0], ic[1], ic[2], i[3] * self.fade]);
+        }
+        let fx = part_tag(pack_fx(shop.get(part).and_then(|f| f.over)), part.k); // and which part it is (the tuner's clicks)
+        for v in &mut self.geo.vertices[start..] { v.fx = fx; }
+    }
+    pub(crate) fn oval_part(&mut self, c: Vec2, rx: f32, ry: f32, rot: f32, part: impl Into<Part>, k: f32) {
+        if self.pass != 2 { let ink = self.col(INK, 1.0); self.fill(&Kit::ring(c, rx, ry, rot, 0.018), ink); }
+        self.part_fill(&Kit::ring(c, rx, ry, rot, 0.0), part.into(), k);
+    }
+    pub(crate) fn poly_part(&mut self, pts: &[Vec2], part: impl Into<Part>, k: f32) {
+        if self.pass != 2 { let ink = self.col(INK, 1.0); self.fill(&Kit::grown(pts, 0.014), ink); }
+        self.part_fill(pts, part.into(), k);
+    }
+    /// An oval part whose flat fill leans toward another colour by `t` (a sooty nose).
+    pub(crate) fn oval_part_toward(&mut self, c: Vec2, rx: f32, ry: f32, rot: f32, part: impl Into<Part>, k: f32, to: [f32; 3], t: f32) {
+        if self.pass != 2 { let ink = self.col(INK, 1.0); self.fill(&Kit::ring(c, rx, ry, rot, 0.018), ink); }
+        self.part_fill_toward(&Kit::ring(c, rx, ry, rot, 0.0), part.into(), k, Some((to, t)));
+    }
+    /// A polygon part whose flat fill leans toward another colour by `t` (a snow-bear's fur warming).
+    pub(crate) fn poly_part_toward(&mut self, pts: &[Vec2], part: impl Into<Part>, k: f32, to: [f32; 3], t: f32) {
+        if self.pass != 2 { let ink = self.col(INK, 1.0); self.fill(&Kit::grown(pts, 0.014), ink); }
+        self.part_fill_toward(pts, part.into(), k, Some((to, t)));
+    }
+    /// A stick of card from a to b, `w` wide, ink-rimmed: a leg's card, an antler's beam or tine, a strap.
+    pub(crate) fn stick_part(&mut self, a: Vec2, b: Vec2, w: f32, part: impl Into<Part>, k: f32) {
+        self.stick_part_toward(a, b, w, 0.3, part, k, [0.0; 3], 0.0);
+    }
+    /// A stick whose ends reach `reach` widths past a and b, its fill leaning toward `to` by `t`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stick_part_toward(&mut self, a: Vec2, b: Vec2, w: f32, reach: f32, part: impl Into<Part>, k: f32, to: [f32; 3], t: f32) {
+        let d = b.sub(a);
+        if d.len() < 1e-5 { return; }
+        let n = Vec2::new(-d.y, d.x).norm().scale(0.5 * w);
+        let e = d.norm().scale(reach * w);
+        self.poly_part_toward(&[a.sub(e).add(n), b.add(e).add(n), b.add(e).sub(n), a.sub(e).sub(n)], part, k, to, t);
+    }
+    /// A part too small for a rim (a stud): the fill only, as dot draws.
+    pub(crate) fn dot_part(&mut self, c: Vec2, r: f32, part: impl Into<Part>, k: f32) {
+        self.part_fill(&Kit::ring(c, r, r, 0.0, 0.0), part.into(), k);
     }
 }
 
@@ -804,6 +876,87 @@ mod tests {
         assert_eq!((turns, p.shown.view), (1, View::FrontQ), "one turn to the quarter view");
     }
 
+    // roadmap: every pose a penguin can be drawn in, one penguin each: standing
+    // and on its belly in each of the five views, and bowled over. Each is
+    // posed by yaw and tilt and stepped until its paper turn settles; placed
+    // close (z 1.5) so no haze mixes into its colours.
+    fn every_pose() -> Vec<(String, Penguin)> {
+        let mut out = Vec::new();
+        let mut rng = Rng::new(5);
+        for belly in [false, true] {
+            for (name, yaw) in [("front", 0.0f32), ("front_q", 0.8), ("side", 1.57), ("back_q", 2.35), ("back", 3.1)] {
+                let mut p = Penguin::new(1, Vec2::new(0.0, 1.5), &mut rng);
+                p.tilt = if belly { LIE } else { 0.0 };
+                p.tilt_to = p.tilt;
+                p.yaw = yaw;
+                p.flap = if belly { 0.5 } else { 0.0 }; // a flap shows the feet that ride past a sliding back
+                for _ in 0..30 { p.step(0.05); }
+                out.push((format!("{}_{name}", if belly { "belly" } else { "up" }), p));
+            }
+        }
+        let mut p = Penguin::new(1, Vec2::new(0.0, 1.5), &mut rng);
+        p.tilt = 0.0; p.tilt_to = 0.0;
+        for _ in 0..10 { p.step(0.05); }
+        p.knocked = KNOCKED - 0.4;
+        out.push(("bowled_over".into(), p));
+        out
+    }
+
+    /// A livery with every penguin part in its own loud colour, none of them any stock ink.
+    fn numbers() -> crate::livery::PaintShop { crate::livery::numbers::loud(crate::livery::Species::Penguin) }
+
+    // roadmap: the paint-by-numbers check (livery::numbers) over every pose a
+    // penguin can be drawn in: a part drawn with a bare constant, or a part
+    // that shows nowhere, fails it.
+    #[test]
+    fn every_part_is_named_in_every_pose_paint_by_numbers() {
+        let cam = Camera::new(1.0 / 8.0, crate::scene::horizon(0.0));
+        let poses = every_pose();
+        let draws: Vec<(String, Box<dyn Fn(&mut VertexBuffers<GpuVertex, u32>, &crate::livery::PaintShop)>)> = poses.into_iter()
+            .map(|(n, p)| { let cam = cam.clone(); (n, Box::new(move |g: &mut VertexBuffers<GpuVertex, u32>, s: &crate::livery::PaintShop| p.draw(g, &cam, 16.0 / 9.0, s)) as Box<dyn Fn(&mut _, &_)>) }).collect();
+        let refs: Vec<(String, &dyn Fn(&mut VertexBuffers<GpuVertex, u32>, &crate::livery::PaintShop))> = draws.iter().map(|(n, f)| (n.clone(), f.as_ref())).collect();
+        crate::livery::numbers::check(crate::livery::Species::Penguin, &refs);
+    }
+
+    // roadmap: the contact sheet for eyes: every pose in the loud livery
+    // (top), then the same poses in a pink gingham tux with frost noted on it
+    // (bottom: the pattern riding the body, mirrored with it). out/penguin_numbers.png.
+    // cargo test --release mirror_penguin_numbers -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn mirror_penguin_numbers() {
+        use crate::fabric::{Cloth, Spec, Weave};
+        use crate::livery::{Effect, Finish, Overlay, PenguinPart};
+        let loud = numbers();
+        let mut pink = crate::livery::PaintShop::stock();
+        pink.set(PenguinPart::Tux, Finish::with(Cloth::from_spec(Spec::new(Weave::Gingham, &[[0.58, 0.29, 0.36], [0.45, 0.12, 0.22]])), Some(Overlay::new(Effect::Frost))));
+        pink.set(PenguinPart::Flippers, Finish::plain([0.45, 0.12, 0.22]));
+        let poses = every_pose();
+        let (w, h) = (1650usize, 420usize);
+        let a = w as f32 / h as f32;
+        let mut geo = VertexBuffers::new();
+        let n = poses.len() as f32;
+        for (row, shop) in [&loud, &pink].into_iter().enumerate() {
+            for (i, (_, p)) in poses.iter().enumerate() {
+                let cam = Camera::new(1.0 / 8.0, crate::scene::horizon(0.0));
+                let start = geo.vertices.len();
+                p.draw(&mut geo, &cam, 1.0, shop);
+                // fit each into its cell: the cells run across, two rows
+                let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+                for v in &geo.vertices[start..] { for j in 0..2 { lo[j] = lo[j].min(v.pos[j]); hi[j] = hi[j].max(v.pos[j]); } }
+                let cw = 2.0 * a / n;
+                let k = (0.85 * cw / (hi[0] - lo[0]).max(1e-4)).min(0.85 / (hi[1] - lo[1]).max(1e-4));
+                let (cx, cy) = (-a + cw * (i as f32 + 0.5), 0.5 - row as f32);
+                for v in &mut geo.vertices[start..] {
+                    v.pos = [(cx + (v.pos[0] - 0.5 * (lo[0] + hi[0])) * k) / a, cy + (v.pos[1] - 0.5 * (lo[1] + hi[1])) * k];
+                }
+            }
+        }
+        std::fs::create_dir_all("out").unwrap();
+        crate::mirror::save_png("out/penguin_numbers.png", &crate::mirror::raster(&geo, w, h, 2, crate::gpu::CLEAR_RGB), w, h).unwrap();
+        eprintln!("out/penguin_numbers.png: {}", poses.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" "));
+    }
+
     #[test]
     fn a_penguin_gets_up_off_its_belly_and_waddles_with_floppy_flippers() {
         let mut rng = Rng::new(2);
@@ -818,9 +971,9 @@ mod tests {
         assert!(hi - lo > 0.1, "flippers flop as it waddles ({lo:.2}..{hi:.2})");
         let cam = Camera::new(1.0 / 8.0, crate::scene::horizon(0.0));
         let mut geo = VertexBuffers::new();
-        for yaw in [0.0, 0.8, 1.57, 3.0] { p.yaw = yaw; p.draw(&mut geo, &cam, 16.0 / 9.0); }
+        for yaw in [0.0, 0.8, 1.57, 3.0] { p.yaw = yaw; p.draw(&mut geo, &cam, 16.0 / 9.0, crate::livery::PaintShop::stock_ref()); }
         p.tilt = LIE; p.speed = 2.0;
-        p.draw(&mut geo, &cam, 16.0 / 9.0);
+        p.draw(&mut geo, &cam, 16.0 / 9.0, crate::livery::PaintShop::stock_ref());
         assert!(!geo.indices.is_empty() && geo.vertices.iter().all(|v| v.pos.iter().all(|c| c.is_finite()) && v.color.iter().take(3).all(|c| *c <= 0.61)));
     }
 
@@ -879,7 +1032,7 @@ mod tests {
         let mut t = make(-3.5 + 7.0, -0.9, 0.785, false, 30, None, (true, false, false));
         t.yaw = 2.356; t.step(1.0 / 60.0); for _ in 0..4 { t.step(1.0 / 60.0); }
         all.push(t);
-        for p in &all { p.draw(&mut geo, &cam, a); }
+        for p in &all { p.draw(&mut geo, &cam, a, crate::livery::PaintShop::stock_ref()); }
         save_png("/home/claude/out/penguins.png", &raster(&geo, w, h, 2, crate::gpu::CLEAR_RGB), w, h).unwrap();
     }
 }

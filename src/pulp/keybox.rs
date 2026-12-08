@@ -28,7 +28,7 @@ pub enum Cap {
     Pip,       // I (info): Pip, whose note looms up; on the note again, the credits open (the app)
     Minus,     // the yard key: the main screen's yard (elves, reindeer, bears, penguins, aurora) or Pip2's tour
     Slash,     // finds the sign's picture: opens its folder with plaque.png selected
-    Space,     // hold: everything but the bar vanishes, revealing the scene
+    Space,     // a press: the picker (everything but the bar away, the scene still and choosable); again, the keyboard
     F(u8),     // F1-F4: frame cap 0..=3
     Seed(u8),  // the number keys 1-9, 0: the cast (slot 9 is the 0 key)
     Backslash,
@@ -87,6 +87,7 @@ const CAP_ROUND: f32 = 0.14;
 const CAP_EDGE: f32 = 0.035;
 const DIM: f32 = 0.55;                              // how far the scene behind darkens...
 const DIM_TO: [f32; 3] = [0.010, 0.014, 0.040];     // ...toward the night sky
+const TUNER_DIM: f32 = 0.78;                        // the tuner sits on a deeper dim: its glasses need the contrast
 const C_CAP: [f32; 4] = [0.04, 0.05, 0.08, 0.86];
 const C_RIM: [f32; 4] = [0.26, 0.32, 0.40, 0.95];   // frosted blue-grey
 const C_FLASH: [f32; 3] = [0.95, 0.20, 0.16];        // a press that did something: a festive red glow
@@ -111,7 +112,8 @@ pub struct Keybox {
     unit: f32,
     aspect: f32,
     flashes: Vec<(Cap, f32, Nudge)>, // (cap, when pressed, what happened)
-    pub peek: bool,                  // Space held: only the bar stays; the scene shows undimmed
+    pub picking: bool,               // the Space picker: only the bar stays; the scene shows undimmed, still, choosable (pulp::picker)
+    pub chosen: Option<(crate::scene::Who, f32)>, // what the picker last took, and when (an animal or thing: for the tuner)
     pub armed: bool,                 // Tab pressed: the next number key opens that elf in the editor
     pub saving: Option<f32>,         // Enter pressed: the pencil writes on the floppy for SAVE_SHOW, then PULP saves and closes
     pub esc_warned: Option<f32>,     // when Esc last shrugged at wet paint: a second Esc soon after closes anyway
@@ -121,6 +123,10 @@ pub struct Keybox {
     pub armed_at: f32,               // when Tab armed: the brush's flick and drip keep time from here
     pub note: Option<f32>,           // Pip's note, out since then (` pressed); any press puts it away
     credits: bool,                   // the note was clicked: the app opens the credits (take_credits)
+    pub tuner: Option<super::tuner::Tuner>, // a species' finish, part by part (picked with Space: pulp::tuner)
+    pub livery_saved: crate::livery::PaintShop, // every species' finish as written (the app hands it over on open, and after saves)
+    pub livery_draft: Option<crate::livery::PaintShop>, // the tuner's unsaved edits (wet paint, like the designer's drafts)
+    livery_save: Option<crate::livery::Species>, // the tuner's floppy (or Enter) asked for this species' file: the app writes it
 }
 
 // roadmap: place each key at its real-keyboard spot in key units (rows
@@ -171,7 +177,7 @@ fn knob_at(spot: Spot) -> Option<usize> {
 impl Keybox {
     pub fn new(aspect: f32) -> Keybox {
         let (caps, unit) = layout(aspect);
-        Keybox { caps, unit, aspect, flashes: Vec::new(), peek: false, armed: false, armed_at: 0.0, designer: None, drafts: vec![None; SEED_KEYS as usize], book: crate::swatch::empty(), esc_warned: None, saving: None, note: None, credits: false }
+        Keybox { caps, unit, aspect, flashes: Vec::new(), picking: false, chosen: None, armed: false, armed_at: 0.0, designer: None, drafts: vec![None; SEED_KEYS as usize], book: crate::swatch::empty(), esc_warned: None, saving: None, note: None, credits: false, tuner: None, livery_saved: crate::livery::PaintShop::stock(), livery_draft: None, livery_save: None }
     }
 
     /// Rebuild the layout for a new window shape, keeping any flashes in flight.
@@ -182,6 +188,7 @@ impl Keybox {
         self.aspect = aspect;
         let door = self.door();
         if let Some(d) = self.designer.as_mut() { d.resize(aspect, door); }
+        if let Some(t) = self.tuner.as_mut() { t.resize(aspect); }
     }
 
     /// The Tab key's box: where the designer falls out of, and flies home to.
@@ -191,25 +198,45 @@ impl Keybox {
 
     /// Which cap a point (sim units) falls on, for clicks.
     pub fn hit(&self, p: Vec2, now: f32) -> Option<Cap> {
+        if self.tuner.is_some() { return None; } // the tuner takes the pointer through grab, not as caps
         if let Some(d) = self.designer.as_ref().filter(|d| !d.closed(now)) { return d.hit(p, now).map(|t| Cap::Pick(t.code())); }
         // Pip's note out: a click on it is Pip's key again (the credits); anywhere else, whatever's there (it puts the note away)
         if self.note.is_some() { let (c, h) = self.note_box(); if (p.x - c.x).abs() <= h.x && (p.y - c.y).abs() <= h.y { return Some(Cap::Pip); } }
         self.caps.iter()
-            .filter(|c| !self.peek || c.cap == Cap::Space)
+            .filter(|c| !self.picking || c.cap == Cap::Space)
             .find(|c| (p.x - c.center.x).abs() <= c.half.x && (p.y - c.center.y).abs() <= c.half.y)
             .map(|c| c.cap)
     }
 
     // roadmap: a column key steps, snaps or steps its knob (when one lives
     // there); F keys choose the frame cap; ; flips the sign; Backspace asks for a
-    // fresh scene; Enter and Esc close (saving or not); Space starts a peek that
-    // lasts until release(). Every other key is blank: a dull pulse. Each press
+    // fresh scene; Enter and Esc close (saving or not); Space opens the picker
+    // (and Space or Esc closes it again). Every other key is blank: a dull pulse. Each press
     // records a flash, bright if something changed, dull if not.
     pub fn press(&mut self, cap: Cap, s: &mut Settings, now: f32) -> Action {
+        // the tuner, while open: Esc back to the picker; Enter saves this species (as its floppy does); Backspace
+        // throws its unsaved paint away (as restore does). Space and the rest do nothing here (user, session 4:
+        // "if picker-edit mode is engaged a second space would do nothing")
+        if let Some(t) = self.tuner.as_ref() {
+            let species = t.species;
+            let nudge = match cap {
+                Cap::Esc => { self.tuner = None; self.picking = true; Nudge::Moved }
+                Cap::Enter => { self.save_livery(species, now); Nudge::Moved }
+                Cap::Backspace => { self.restore_livery(species); Nudge::Moved }
+                _ => Nudge::AtLimit,
+            };
+            self.flashes.push((Cap::Space, now, nudge));
+            return Action::Stay;
+        }
         // Pip's note: out, a press on it asks for the credits (once it's fully up); any other press just puts it away
         if let Some(t) = self.note.take() {
             if cap == Cap::Pip && now - t >= glyphs::LOOM { self.credits = true; }
             self.flashes.push((Cap::Pip, now, Nudge::Moved));
+            return Action::Stay;
+        }
+        if self.picking {
+            let nudge = if matches!(cap, Cap::Space | Cap::Esc) { self.picking = false; Nudge::Moved } else { Nudge::AtLimit };
+            self.flashes.push((Cap::Space, now, nudge));
             return Action::Stay;
         }
         if cap == Cap::Pip && self.designer.is_none() && !self.armed {
@@ -240,14 +267,9 @@ impl Keybox {
         // opens its elf; Tab or Esc backs out; anything else just shrugs.
         if self.armed {
             let (nudge, action) = match cap {
-                Cap::Seed(i) => {
-                    self.armed = false;
-                    self.peek = false;
-                    self.designer = Some(super::designer::Designer::open(self.aspect, self.door(), i, now));
-                    (Nudge::Moved, Action::Edit(i))
-                }
+                Cap::Seed(i) => (Nudge::Moved, self.edit_elf(i, now)),
                 Cap::Tab | Cap::Esc => { self.armed = false; (Nudge::Moved, Action::Stay) }
-                Cap::Space => { self.peek = true; (Nudge::Moved, Action::Stay) }
+                Cap::Space => { self.armed = false; self.picking = true; (Nudge::Moved, Action::Stay) }
                 _ => (Nudge::AtLimit, Action::Stay),
             };
             self.flashes.retain(|f| f.0 != cap && now - f.1 < FLASH_TIME * 4.0);
@@ -284,7 +306,7 @@ impl Keybox {
                 (Nudge::AtLimit, Action::Stay)
             }
             Cap::Esc => (Nudge::Moved, Action::Close { save: false }),
-            Cap::Space => { self.peek = true; (Nudge::Moved, Action::Stay) }
+            Cap::Space => { self.picking = true; (Nudge::Moved, Action::Stay) }
             Cap::Seed(i) => (Nudge::Moved, Action::Cast(i)),
             // the editor key, just left of the 1: arms; the next number chooses whom to edit
             Cap::Tab => { self.armed = true; self.armed_at = now; (Nudge::Moved, Action::Stay) }
@@ -295,9 +317,34 @@ impl Keybox {
         action
     }
 
-    /// A key (or the mouse button) let go: ends a peek if it was the space bar.
-    pub fn release(&mut self, cap: Cap) {
-        if cap == Cap::Space { self.peek = false; }
+    /// A key (or the mouse button) let go. Nothing waits on a release now: the space bar's
+    /// hold-to-peek became the press-for-the-picker (session 4). Kept so main's key path stays whole.
+    pub fn release(&mut self, _cap: Cap) {}
+
+    /// The designer, opened on a number key's elf (Tab then a number, or a cast elf clicked in the picker).
+    pub fn edit_elf(&mut self, slot: u8, now: f32) -> Action {
+        self.armed = false;
+        self.picking = false;
+        self.designer = Some(super::designer::Designer::open(self.aspect, self.door(), slot, now));
+        Action::Edit(slot)
+    }
+
+    // roadmap: a click in the picker took an actor. A cast elf (its number
+    // key found by the app from its seed) falls into the designer; one of a
+    // species the tuner can show opens the tuner on that species; anything
+    // else is remembered and flashes, and the picker stays up so another can
+    // be tried.
+    pub fn took(&mut self, who: crate::scene::Who, slot: Option<u8>, now: f32) -> Action {
+        if let Some(k) = slot { return self.edit_elf(k, now); }
+        if let crate::scene::Who::Kind { species, .. } = who {
+            if species.tunable() {
+                self.tuner = Some(super::tuner::Tuner::open(species, self.aspect));
+                self.picking = false;
+                return Action::Stay;
+            }
+        }
+        self.chosen = Some((who, now));
+        Action::Stay
     }
 
     fn flash(&self, cap: Cap, now: f32) -> Option<(f32, Nudge, f32)> {
@@ -308,9 +355,14 @@ impl Keybox {
     }
 
     // roadmap: dim the scene, then each cap (rim, then face, both warmed by a
-    // fresh flash), its glyph, and the meters. While peeking: no dimming, and
-    // only the space bar, held lit, so letting go is the reveal undone.
+    // fresh flash), its glyph, and the meters. While picking: no dimming, and
+    // only the space bar, held lit, so the scene is all there is to choose from.
     pub fn draw(&self, geo: &mut VertexBuffers<GpuVertex, u32>, s: &Settings, now: f32, live: Live, cast: &[Option<crate::design::ElfDesign>]) {
+        if let Some(t) = self.tuner.as_ref() {
+            quad(geo, self.aspect, Vec2::new(0.0, 0.0), Vec2::new(self.aspect, 1.0), [DIM_TO[0], DIM_TO[1], DIM_TO[2], TUNER_DIM]);
+            t.draw(geo, self.shop_shown(), &self.book, self.livery_dirty(t.species), now);
+            return;
+        }
         match self.designer.as_ref() {
             Some(d) => {
                 let dirty = d.slot().is_some_and(|k| self.drafts.get(k as usize).is_some_and(|x| x.is_some()));
@@ -337,8 +389,54 @@ impl Keybox {
         (now - t >= SAVE_SHOW).then(|| { self.saving = None; Action::Close { save: true } })
     }
 
-    /// Whether any elf has unsaved designer changes (wet paint).
-    pub fn wet(&self) -> bool { self.drafts.iter().any(|d| d.is_some()) }
+    /// Whether any elf has unsaved designer changes, or any species unsaved tuner paint (wet paint).
+    pub fn wet(&self) -> bool { self.drafts.iter().any(|d| d.is_some()) || self.livery_wet() }
+
+    // ---- the tuner's paint ----
+
+    /// Every species' finish as shown: the tuner's draft, else as saved.
+    pub fn shop_shown(&self) -> &crate::livery::PaintShop { self.livery_draft.as_ref().unwrap_or(&self.livery_saved) }
+
+    /// Whether a species has unsaved tuner paint.
+    pub fn livery_dirty(&self, s: crate::livery::Species) -> bool {
+        self.livery_draft.as_ref().is_some_and(|d| d.livery(s).text() != self.livery_saved.livery(s).text())
+    }
+    pub fn livery_wet(&self) -> bool { crate::livery::SPECIES.iter().any(|s| self.livery_dirty(*s)) }
+
+    /// The tuner made an edit: it goes into the draft (begun from what's saved).
+    fn apply_livery(&mut self, e: Option<(crate::livery::Part, crate::livery::Finish)>) {
+        let Some((p, f)) = e else { return };
+        let saved = &self.livery_saved;
+        self.livery_draft.get_or_insert_with(|| saved.clone()).set(p, f);
+    }
+
+    /// Save a species' paint: the pencil writes on the tuner's floppy, and the app is asked to write the file.
+    fn save_livery(&mut self, s: crate::livery::Species, now: f32) {
+        if !self.livery_dirty(s) { return; }
+        if let Some(t) = self.tuner.as_mut() { t.wrote_at = Some(now); }
+        self.livery_save = Some(s);
+    }
+
+    /// Throw a species' unsaved paint away: back to how it's saved.
+    fn restore_livery(&mut self, s: crate::livery::Species) {
+        let saved = self.livery_saved.livery(s).clone();
+        if let Some(d) = self.livery_draft.as_mut() { d.put(saved); }
+    }
+
+    /// Put a whole species back to stock (its original dragged out of the tuner's bin): unsaved paint like
+    /// any other, so the floppy (or Enter) writes it, and writing stock removes the species' file.
+    fn stock_livery(&mut self, s: crate::livery::Species) {
+        let saved = &self.livery_saved;
+        self.livery_draft.get_or_insert_with(|| saved.clone()).put(crate::livery::Livery::stock(s));
+    }
+
+    /// The species whose file the app should write now (the floppy, or Enter on the tuner), once.
+    pub fn take_livery_save(&mut self) -> Option<crate::livery::Species> { self.livery_save.take() }
+
+    /// The app wrote a species' file: its draft is the saved paint from now on.
+    pub fn livery_written(&mut self, s: crate::livery::Species) {
+        if let Some(d) = self.livery_draft.as_ref() { let l = d.livery(s).clone(); self.livery_saved.put(l); }
+    }
 
     /// Every unsaved elf, for PULP's Enter to write with the settings.
     pub fn take_all_drafts(&mut self) -> Vec<(u8, crate::design::ElfDesign)> {
@@ -352,6 +450,21 @@ impl Keybox {
 
     /// Pressed at `p`: true if it took hold of a piece of the dolly (then it isn't a click).
     pub fn grab(&mut self, p: Vec2, now: f32, cast: &[Option<crate::design::ElfDesign>]) -> bool {
+        // the tuner: its buttons, its parts, its samples, its knobs
+        if let Some(t) = self.tuner.as_mut() {
+            use super::tuner::Press;
+            let shop = self.livery_draft.as_ref().unwrap_or(&self.livery_saved);
+            let (press, e) = t.grab(p, shop, &self.book);
+            let species = t.species;
+            self.apply_livery(e);
+            match press {
+                Press::Back => { self.tuner = None; self.picking = true; }
+                Press::Restore => self.restore_livery(species),
+                Press::Save => self.save_livery(species, now),
+                Press::Took | Press::Nothing => {}
+            }
+            return press != Press::Nothing;
+        }
         let d = self.on_bench(cast);
         let book = &self.book;
         let took = self.designer.as_mut().is_some_and(|b| b.grab(p, now, d.as_ref(), book));
@@ -361,6 +474,12 @@ impl Keybox {
 
     /// The pointer moved: a held piece follows it.
     pub fn drag(&mut self, p: Vec2, now: f32, cast: &[Option<crate::design::ElfDesign>]) {
+        if let Some(t) = self.tuner.as_mut() {
+            let shop = self.livery_draft.as_ref().unwrap_or(&self.livery_saved);
+            let e = t.drag(p, shop);
+            self.apply_livery(e);
+            return;
+        }
         if !self.designer.as_ref().is_some_and(|b| b.gripping()) { return; }
         let d = self.on_bench(cast);
         let book = &self.book;
@@ -383,6 +502,19 @@ impl Keybox {
     /// Let go at `p`; true if the swatch book changed.
     pub fn let_go(&mut self, p: Vec2, now: f32, cast: &[Option<crate::design::ElfDesign>]) -> bool {
         use super::designer::Outcome;
+        if let Some(t) = self.tuner.as_mut() {
+            // a part's edit goes into the draft; a part dropped on a book cell is kept there (the app writes the book)
+            let shop = self.livery_draft.as_ref().unwrap_or(&self.livery_saved);
+            let drop = t.let_go(p, shop);
+            let species = t.species;
+            self.apply_livery(drop.edit);
+            // the bin: a part dropped in has its original back; the original carried out puts the species back
+            if let Some(part) = drop.clear { let saved = &self.livery_saved; self.livery_draft.get_or_insert_with(|| saved.clone()).clear(part); }
+            if drop.original { self.stock_livery(species); }
+            let Some((k, sw)) = drop.keep else { return false };
+            if let Some(cell) = self.book.get_mut(k) { *cell = Some(sw); }
+            return true;
+        }
         let d = self.on_bench(cast);
         let Some(out) = self.designer.as_mut().and_then(|b| b.let_go(p, now, d.as_ref(), &self.book)) else { return false };
         let mut draft = |slot: u8, f: &dyn Fn(&mut crate::design::ElfDesign) -> bool| {
@@ -401,23 +533,23 @@ impl Keybox {
     /// The keyboard itself (level 0 of the designer's falls).
     fn board(&self, geo: &mut VertexBuffers<GpuVertex, u32>, s: &Settings, now: f32, live: Live, cast: &[Option<crate::design::ElfDesign>]) {
         let a = self.aspect;
-        if !self.peek {
+        if !self.picking {
             quad(geo, a, Vec2::new(0.0, 0.0), Vec2::new(a, 1.0), [DIM_TO[0], DIM_TO[1], DIM_TO[2], DIM]);
         }
         for c in &self.caps {
-            if self.peek && c.cap != Cap::Space { continue; }
+            if self.picking && c.cap != Cap::Space { continue; }
             let (glow, kind, t) = self.flash(c.cap, now).unwrap_or((0.0, Nudge::Moved, 0.0));
             let shake = if kind == Nudge::AtLimit { SHAKE * self.unit * glow * (t * 45.0).sin() } else { 0.0 };
             let ctr = c.center.add(Vec2::new(shake, 0.0));
             let hot = if kind == Nudge::AtLimit { C_DULL } else { C_FLASH };
             let mix = |base: [f32; 4], k: f32| [base[0] + (hot[0] - base[0]) * k, base[1] + (hot[1] - base[1]) * k, base[2] + (hot[2] - base[2]) * k, base[3]];
-            let glow = if self.peek { 1.0 } else { glow };
+            let glow = if self.picking { 1.0 } else { glow };
             let look = match c.cap { Cap::Seed(i) => live.cast.get(i as usize).copied().unwrap_or_default(), _ => CastLook::Blank };
             let roll_call = self.armed && matches!(c.cap, Cap::Seed(_)); // armed: every slot's rim lit: pick one to paint
             let lit = self.is_selected(c.cap, s) || look == CastLook::On || roll_call;
             let rim = mix(if lit { C_TICK_ON } else { C_RIM }, glow);
             // unsaved changes (settings, or wet paint): Enter's floppy breathes and its rim blinks lit
-            let unsaved = live.unsaved && c.cap == Cap::Enter && !self.peek;
+            let unsaved = live.unsaved && c.cap == Cap::Enter && !self.picking;
             let rim = if unsaved { let k = 0.5 + 0.5 * (now * BLINK).sin(); mix_to(rim, C_TICK_ON, k) } else { rim };
             if unsaved {
                 let breath = 0.5 + 0.5 * (now * BLINK).sin();
@@ -474,7 +606,7 @@ impl Keybox {
                 }
                 Cap::Pip => glyphs::pip(geo, a, ctr, face, self.note.is_some(), now), // Pip, the note-keeper
                 Cap::Minus => glyphs::yard_face(geo, a, ctr, face, s.yard_face(), now), // which yard, or Pip2's tour
-                Cap::Space => load_line(geo, a, ctr, face, live.load, now), // seen while peeking: that's when the scene is watched
+                Cap::Space => load_line(geo, a, ctr, face, live.load, now), // seen while picking: that's when the scene is watched
                 // armed: every regular in full colour, benched ones too (you can't paint
                 // Bobby if all you can see of him is frost); empty slots stay outlines
                 Cap::Seed(i) if roll_call => match cast.get(i as usize).and_then(|d| d.as_ref()) {
@@ -498,13 +630,13 @@ impl Keybox {
             }
             self.bump(geo, c, ctr);
             // armed: every key but the numbers and Tab sinks back into the dark
-            if self.armed && !self.peek && !matches!(c.cap, Cap::Seed(_) | Cap::Tab) {
+            if self.armed && !self.picking && !matches!(c.cap, Cap::Seed(_) | Cap::Tab) {
                 rounded(geo, a, c.center, c.half, self.unit * CAP_ROUND, [DIM_TO[0], DIM_TO[1], DIM_TO[2], ARMED_HUSH]);
             }
         }
-        if !self.peek && !self.armed { self.meters(geo, s); }
+        if !self.picking && !self.armed { self.meters(geo, s); }
         // Pip's note, looming up over the board from Pip's key
-        if let (Some(t), false) = (self.note, self.peek) {
+        if let (Some(t), false) = (self.note, self.picking) {
             if let Some(pk) = self.caps.iter().find(|c| c.cap == Cap::Pip) {
                 let (c, h) = self.note_box();
                 glyphs::pip_note(geo, self.aspect, pk.center, c, h, ((now - t) / glyphs::LOOM).clamp(0.0, 1.0), now);
@@ -785,12 +917,86 @@ mod tests {
         }
     }
 
+    // roadmap: the whole round from the picker: a penguin clicked opens the
+    // tuner; Space does nothing
+    // there; a press on the dial's gingham well is wet paint; Backspace
+    // throws it away; again, then Enter asks the app to write the penguin's
+    // file, and once written it's dry; Esc goes back to the picker, and Space
+    // brings the keyboard back.
+    #[test]
+    fn the_picker_opens_the_tuner_and_its_paint_dries_only_when_written() {
+        use crate::livery::{PenguinPart, Species};
+        use crate::scene::Who;
+        let mut kb = Keybox::new(16.0 / 9.0);
+        let mut s = Settings::home();
+        kb.press(Cap::Space, &mut s, 1.0);
+        assert!(kb.picking);
+        kb.took(Who::Kind { species: Species::Penguin, id: 2 }, None, 1.2);
+        assert!(kb.tuner.is_some() && !kb.picking, "a penguin: the tuner");
+        kb.press(Cap::Space, &mut s, 1.3);
+        assert!(kb.tuner.is_some() && !kb.picking, "Space does nothing while tuning");
+        let weave = |kb: &mut Keybox, w: crate::fabric::Weave| {
+            // the tux's chip is first (in hand already); the weave dial's well for `w`, where the tuner lays it
+            let t = kb.tuner.as_ref().unwrap();
+            let l = t.lay_for_test();
+            let gw = crate::fabric::WEAVES.iter().position(|x| *x == w).unwrap();
+            let p = l.dial.mark(gw);
+            assert!(kb.grab(p, 1.4, &[]), "the dial is taken");
+            kb.let_go(p, 1.45, &[]);
+        };
+        let gingham = |kb: &mut Keybox| weave(kb, crate::fabric::Weave::Gingham);
+        gingham(&mut kb);
+        assert!(kb.wet() && kb.livery_dirty(Species::Penguin), "wet paint");
+        assert!(kb.shop_shown().get(PenguinPart::Tux).is_some());
+        kb.press(Cap::Backspace, &mut s, 1.5);
+        assert!(!kb.wet(), "restored: dry again");
+        gingham(&mut kb);
+        kb.press(Cap::Enter, &mut s, 1.6);
+        assert_eq!(kb.take_livery_save(), Some(Species::Penguin), "the app is asked to write it");
+        assert!(kb.wet(), "still wet until it's written");
+        kb.livery_written(Species::Penguin);
+        assert!(!kb.wet() && kb.livery_saved.get(PenguinPart::Tux).is_some(), "written: saved, dry");
+        // the species dial turned away and back: the penguins' new paint waits, wet, while the reindeer is in hand
+        weave(&mut kb, crate::fabric::Weave::Stripes);
+        let right = kb.tuner.as_ref().unwrap().dial_edge_for_test(1);
+        assert!(kb.grab(right, 1.605, &[]));
+        kb.let_go(right, 1.606, &[]);
+        assert_eq!(kb.tuner.as_ref().unwrap().species, Species::Reindeer, "the dial: the penguin's right-hand neighbour");
+        assert!(kb.livery_dirty(Species::Penguin), "the penguins' paint still wet");
+        let left = kb.tuner.as_ref().unwrap().dial_edge_for_test(-1);
+        kb.grab(left, 1.607, &[]);
+        kb.let_go(left, 1.608, &[]);
+        assert_eq!(kb.tuner.as_ref().unwrap().species, Species::Penguin);
+        kb.press(Cap::Enter, &mut s, 1.609);
+        assert_eq!(kb.take_livery_save(), Some(Species::Penguin));
+        kb.livery_written(Species::Penguin);
+        // the bin: a tap gives nothing back; the original dragged out onto a glass puts every penguin back, as unsaved
+        // paint until written (and written, no file at all)
+        let (bin, glass) = kb.tuner.as_ref().unwrap().bin_and_glass_for_test();
+        assert!(kb.grab(bin, 1.61, &[]));
+        kb.let_go(bin, 1.611, &[]);
+        assert!(!kb.wet(), "a tap on the bin: nothing");
+        assert!(kb.grab(bin, 1.62, &[]));
+        kb.drag(glass, 1.625, &[]);
+        kb.let_go(glass, 1.63, &[]);
+        assert!(kb.shop_shown().livery(Species::Penguin).is_stock(), "shown at stock");
+        assert!(kb.wet(), "wet until the floppy");
+        kb.press(Cap::Enter, &mut s, 1.64);
+        assert_eq!(kb.take_livery_save(), Some(Species::Penguin));
+        kb.livery_written(Species::Penguin);
+        assert!(!kb.wet() && kb.livery_saved.livery(Species::Penguin).is_stock(), "written: stock is what's saved");
+        kb.press(Cap::Esc, &mut s, 1.7);
+        assert!(kb.tuner.is_none() && kb.picking, "Esc: back to the picker");
+        kb.press(Cap::Space, &mut s, 1.8);
+        assert!(!kb.picking, "Space: the keyboard");
+    }
+
     #[test]
     fn a_click_lands_on_the_cap_it_hits() {
         let mut kb = Keybox::new(16.0 / 9.0);
         for c in &kb.caps { assert_eq!(kb.hit(c.center, 0.0), Some(c.cap)); }
         assert_eq!(kb.hit(Vec2::new(0.0, -0.999), 0.0), None);
-        kb.peek = true;
+        kb.picking = true;
         for c in &kb.caps { assert_eq!(kb.hit(c.center, 0.0), if c.cap == Cap::Space { Some(Cap::Space) } else { None }); }
     }
 
@@ -894,9 +1100,16 @@ mod tests {
         assert_eq!(kb.press(Cap::Esc, &mut s, 0.6), Action::Stay, "nothing else while it writes");
         assert_eq!(kb.ripe(0.5 + SAVE_SHOW), Some(Action::Close { save: true }), "then the save and the close");
         kb.press(Cap::Space, &mut s, 0.55);
-        assert!(kb.peek);
+        assert!(kb.picking, "one press: the picker");
         kb.release(Cap::Space);
-        assert!(!kb.peek);
+        assert!(kb.picking, "letting go changes nothing: no more holding the bar down");
+        assert_eq!(kb.press(Cap::Col { col: 0, row: 2 }, &mut s, 0.56), Action::Stay);
+        assert_eq!(s.ratio(super::super::K::Zoom), before.ratio(super::super::K::Zoom), "a key while picking moves no setting it can't show");
+        kb.press(Cap::Space, &mut s, 0.57);
+        assert!(!kb.picking, "Space again: the keyboard back");
+        kb.press(Cap::Space, &mut s, 0.58);
+        assert_eq!(kb.press(Cap::Esc, &mut s, 0.59), Action::Stay, "Esc leaves the picker, not PULP");
+        assert!(!kb.picking);
         assert_eq!(kb.press(Cap::Esc, &mut s, 0.6), Action::Close { save: false });
         let mut z = Settings::home();
         assert_eq!(kb.press(Cap::Col { col: 0, row: 2 }, &mut z, 0.7), Action::Stay);

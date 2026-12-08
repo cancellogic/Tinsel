@@ -22,7 +22,7 @@ fn band(x: f32, w: f32, px: f32) -> f32 {
     let d = (x - x.floor() - 0.5).abs();
     1.0 - crate::draw::smoothstep(0.5 * w - px, 0.5 * w + px, d)
 }
-fn shade(color: [f32; 4], alt: u32, uv: [f32; 2], pat: u32, px: [f32; 2]) -> [f32; 4] {
+fn shade(color: [f32; 4], alt: u32, uv: [f32; 2], pat: u32, px: [f32; 2], clip: [f32; 2], t: f32) -> [f32; 4] {
     let id = crate::draw::role::id(pat);
     if id == pattern::FLAT { return color; }
     let px = [px[0].max(1e-5), px[1].max(1e-5)];
@@ -57,16 +57,29 @@ fn shade(color: [f32; 4], alt: u32, uv: [f32; 2], pat: u32, px: [f32; 2]) -> [f3
         }
         pattern::FROST => crate::draw::frost(uv, pat),
         pattern::RAYS => crate::draw::rays(uv),
+        pattern::FX_FROST => crate::draw::fx_frost(uv),
+        pattern::FX_GLITTER => crate::draw::fx_glitter(uv, clip, t),
+        pattern::FX_FLOCK => crate::draw::fx_flock(uv),
+        pattern::FX_LEAF => crate::draw::fx_leaf(uv, clip, t),
+        pattern::FX_ICE => crate::draw::fx_ice(uv, clip, t),
+        pattern::FX_IRID => crate::draw::fx_irid(uv, clip, t),
+        pattern::FX_CANDY => crate::draw::fx_candy(uv, clip, t),
         _ => (0.0, 0.0),
     };
     let (lo, hi) = match id {
         pattern::FROST => (crate::draw::FROST_FADE[0], crate::draw::FROST_FADE[1]),
         pattern::RAYS => (crate::draw::RAY_FADE[0], crate::draw::RAY_FADE[1]),
+        pattern::FX_FROST..=pattern::FX_CANDY => { let f = crate::draw::fx_fade(id); (f[0], f[1]) }
         _ => (0.25, 0.6),
     };
     let fine = crate::draw::smoothstep(lo, hi, e);
+    let phase = crate::draw::irid_phase(uv, clip, t); // (before t names the mix)
     let t = k + (mean - k) * fine;
-    let a = [0, 1, 2, 3].map(|i| ((alt >> (8 * i)) & 0xFF) as f32 / 255.0);
+    let mut a = [0, 1, 2, 3].map(|i| ((alt >> (8 * i)) & 0xFF) as f32 / 255.0);
+    if id == pattern::FX_IRID { // (gpu.rs's paint, in step: the film's tint up close, the plain ink far off)
+        let f = crate::draw::film([a[0], a[1], a[2]], phase);
+        for i in 0..3 { a[i] = f[i] + (a[i] - f[i]) * fine; }
+    }
     [0, 1, 2, 3].map(|i| color[i] + (a[i] - color[i]) * t)
 }
 
@@ -113,8 +126,8 @@ pub fn raster(g: &VertexBuffers<GpuVertex, u32>, w: usize, h: usize, ss: usize, 
                 let mix = |a: f32, b: f32, c: f32| a * w0 + b * w1 + c * w2;
                 let color = [0, 1, 2, 3].map(|k| mix(v[0].color[k], v[1].color[k], v[2].color[k]));
                 let uv = [mix(v[0].uv[0], v[1].uv[0], v[2].uv[0]), mix(v[0].uv[1], v[1].uv[1], v[2].uv[1])];
-                let c = shade(color, v[0].alt, uv, v[0].pattern, px);
                 let clip = [qx / sw as f32 * 2.0 - 1.0, 1.0 - qy / sh as f32 * 2.0];
+                let c = shade(color, v[0].alt, uv, v[0].pattern, px, clip, look[1]);
                 let c = crate::draw::shine(c, v[0].pattern, uv, clip, [qx / ss as f32, qy / ss as f32], look);
                 let a = c[3].clamp(0.0, 1.0);
                 let dst = &mut img[y as usize * sw + x as usize];
@@ -259,6 +272,12 @@ mod tests {
             let mut cast: Vec<Option<crate::design::ElfDesign>> = looks.iter().enumerate().map(|(k, l)| (*l != crate::pulp::keybox::CastLook::Blank).then(|| crate::design::ElfDesign::roll(31 + k as u64 * 7, 1.5))).collect();
             // MIRROR_JERSEY="star 7": the first regular's jersey, front then back
             if let (Ok(b), Some(Some(d))) = (std::env::var("MIRROR_JERSEY"), cast.get_mut(0)) { d.jersey = crate::emblem::from_old_back(&b); }
+            // MIRROR_TURN=45: the first regular's coat a royal tartan turned that far (snapped to the loom's stops)
+            if let (Ok(t), Some(Some(d))) = (std::env::var("MIRROR_TURN"), cast.get_mut(0)) {
+                let mut sp = crate::fabric::royal().spec;
+                sp.turn = t.parse().unwrap_or(0.0);
+                d.outfit.coat = crate::fabric::Cloth::from_spec(sp);
+            }
             // MIRROR_CROP=1: the first regular's hair cropped short (the jersey unhidden)
             if let (true, Some(Some(d))) = (env_f("MIRROR_CROP", 0.0) > 0.5, cast.get_mut(0)) { d.hair.back = crate::hair::Back::Crop; }
             // MIRROR_DESIGN=1: Tab, then 1, into the designer; MIRROR_PART=1..6 falls on into that panel;

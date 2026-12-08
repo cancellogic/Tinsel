@@ -158,7 +158,7 @@ impl Loose {
     // in its cloth); a scarf is a wavy strip, flapping as it flies and lying
     // in loose folds once down. Upright projection, as the puppets.
     /// `gleam`: the shine look is on (a bauble gleams now and then: draw::gleam).
-    pub fn draw(&self, geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32, clock: f32, gleam: bool) {
+    pub fn draw(&self, geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32, clock: f32, gleam: bool, shop: &crate::livery::PaintShop) {
         let far = far_snow();
         let hz = (haze(self.at[2]) * 0.9).max(self.buried()); // snowed over: into the snow's colour
         let tint = |c: [f32; 3], k: f32| [c[0] * k * (1.0 - hz) + far[0] * hz, c[1] * k * (1.0 - hz) + far[1] * hz, c[2] * k * (1.0 - hz) + far[2] * hz, 1.0];
@@ -171,7 +171,7 @@ impl Loose {
                 let r = crate::pine::BAUBLE_R * unit;
                 let ctr = Vec2::new(base.x, base.y + r * 0.6);
                 disc(geo, aspect, ctr, r * 1.3, r * 1.3, tint(ink, 1.0));
-                disc(geo, aspect, ctr, r, r, tint(*c, 0.9));
+                disc(geo, aspect, ctr, r, r, tint(shop.ink(crate::livery::PinePart::Baubles, *c), 0.9)); // tinted as the pines' baubles are
                 let (s, co) = self.spin.sin_cos();
                 let glint = ctr.add(Vec2::new(-0.35 * r * co, 0.35 * r * s.abs()));
                 disc(geo, aspect, glint, r * 0.28, r * 0.28, tint([0.55, 0.55, 0.52], 1.0));

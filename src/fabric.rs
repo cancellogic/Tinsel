@@ -56,7 +56,7 @@ pub fn red_green_swap(c: [f32; 3]) -> [f32; 3] {
 /// One pass of pattern over a card: a shader code, its ink (with strength
 /// as alpha), how many card units one repeat spans, and where it starts.
 #[derive(Clone, Copy, Debug)]
-pub struct Layer { pub code: u32, pub ink: [f32; 4], pub period: f32, pub offset: [f32; 2] }
+pub struct Layer { pub code: u32, pub ink: [f32; 4], pub period: f32, pub offset: [f32; 2], pub rot: [f32; 2] } // rot: the cloth's turn (cos, sin)
 
 /// The kinds of weave the designer's dial offers (a tartan is one of the
 /// Christmas setts: its bands' geometry; the colours are anyone's).
@@ -114,7 +114,19 @@ impl Weave {
 /// its colours (base first), a scale on the weave's own repeat, a line width
 /// (stripes, windowpane) and a stripe direction.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Spec { pub weave: Weave, pub inks: Vec<[f32; 3]>, pub scale: f32, pub width: f32, pub dir: u32 }
+pub struct Spec { pub weave: Weave, pub inks: Vec<[f32; 3]>, pub scale: f32, pub width: f32, pub dir: u32, pub turn: f32 } // turn: degrees
+
+/// The turns a cloth may be cut at, in degrees (user, session 4): every 15 degrees, plus a few just off the
+/// square (5, 85, 95, 175) for the look of a hand-cut cloth. A turn spins the whole pattern on the card. A
+/// half turn keeps a twill's hand (a turn is no mirror) but runs an uneven sett's stripes in reverse order:
+/// "an upside-down left-pointing plaid", as Dustan put it, so 180 is a cloth of its own, not 0 again.
+pub const TURNS: [f32; 17] = [0.0, 5.0, 15.0, 30.0, 45.0, 60.0, 75.0, 85.0, 90.0, 95.0, 105.0, 120.0, 135.0, 150.0, 165.0, 175.0, 180.0];
+
+/// The stop nearest a turn (degrees).
+pub fn snap_turn(t: f32) -> f32 {
+    let t = if t.is_finite() { t } else { 0.0 };
+    TURNS.iter().copied().min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs())).unwrap_or(0.0)
+}
 
 pub const SCALE_MIN: f32 = 0.5;
 pub const SCALE_MAX: f32 = 2.2;
@@ -125,7 +137,7 @@ impl Spec {
         let mut v: Vec<[f32; 3]> = inks.iter().copied().take(weave.inks()).collect();
         let pad: Vec<[f32; 3]> = match weave { Weave::Tartan(s) => s.stock(), _ => vec![CREAM, RED, GREEN] };
         while v.len() < weave.inks() { v.push(pad[v.len() % pad.len()]); }
-        Spec { weave, inks: v, scale: 1.0, width: weave.default_width(), dir: pattern::ACROSS_V }
+        Spec { weave, inks: v, scale: 1.0, width: weave.default_width(), dir: pattern::ACROSS_V, turn: 0.0 }
     }
 
     /// The same colours (as many as fit) in another weave, its own home width.
@@ -166,9 +178,12 @@ impl Cloth {
         let snap = |x: f32| (x * 100.0).round() / 100.0;
         spec.scale = snap(spec.scale.clamp(SCALE_MIN, SCALE_MAX));
         spec.width = snap(spec.width.clamp(0.05, 0.9));
+        spec.turn = snap_turn(spec.turn);
         let p = spec.weave.period() * spec.scale;
         let base = spec.inks[0];
-        let one = |id: u32, w: f32, dir: u32, a: f32| Layer { code: code(id, w, dir), ink: ink(spec.inks[1], a), period: p, offset: [0.0; 2] };
+        let rot = [spec.turn.to_radians().cos(), spec.turn.to_radians().sin()];
+        let rot = if spec.turn == 0.0 { [1.0, 0.0] } else { rot }; // exactly: an unturned cloth's uvs are as they always were
+        let one = |id: u32, w: f32, dir: u32, a: f32| Layer { code: code(id, w, dir), ink: ink(spec.inks[1], a), period: p, offset: [0.0; 2], rot };
         let mut colors = vec![base];
         let layers = match spec.weave {
             Weave::Plain => Vec::new(),
@@ -180,8 +195,8 @@ impl Cloth {
                 colors.push(spec.inks[2]);
                 let mut l = Vec::new();
                 for (c, off) in [(spec.inks[1], 0.0), (spec.inks[2], 0.5)] {
-                    l.push(Layer { code: code(pattern::STRIPES, spec.width, pattern::ACROSS_U), ink: ink(c, 1.0), period: p, offset: [off, 0.0] });
-                    l.push(Layer { code: code(pattern::STRIPES, spec.width, pattern::ACROSS_V), ink: ink(c, 1.0), period: p, offset: [0.0, off] });
+                    l.push(Layer { code: code(pattern::STRIPES, spec.width, pattern::ACROSS_U), ink: ink(c, 1.0), period: p, offset: [off, 0.0], rot });
+                    l.push(Layer { code: code(pattern::STRIPES, spec.width, pattern::ACROSS_V), ink: ink(c, 1.0), period: p, offset: [0.0, off], rot });
                 }
                 l
             }
@@ -193,11 +208,11 @@ impl Cloth {
                         // a band centred at `at` of the sett: the stripe pattern is centred on 0.5, so shift by 0.5 - at
                         let off = 0.5 - at;
                         let offset = if dir == pattern::ACROSS_U { [off, 0.0] } else { [0.0, off] };
-                        l.push(Layer { code: code(pattern::STRIPES, width, dir), ink: ink(c, 0.6), period: p, offset });
+                        l.push(Layer { code: code(pattern::STRIPES, width, dir), ink: ink(c, 0.6), period: p, offset, rot });
                     }
                     if width >= 0.08 && !colors.contains(&c) { colors.push(c); }
                 }
-                l.push(Layer { code: code(pattern::STRIPES, 0.5, pattern::TWILL), ink: ink(BLACK, 0.12), period: p * 0.08, offset: [0.0; 2] });
+                l.push(Layer { code: code(pattern::STRIPES, 0.5, pattern::TWILL), ink: ink(BLACK, 0.12), period: p * 0.08, offset: [0.0; 2], rot });
                 l
             }
         };
@@ -234,6 +249,7 @@ impl Cloth {
         if s.weave.has_dir() && s.dir != pattern::ACROSS_V {
             out.push_str(if s.dir == pattern::ACROSS_U { " dir=u" } else { " dir=twill" });
         }
+        if s.weave != Weave::Plain && s.turn != 0.0 { out.push_str(&format!(" turn={}", s.turn as i32)); }
         out
     }
 
@@ -266,6 +282,7 @@ impl Cloth {
                 "scale" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { spec.scale = x.clamp(SCALE_MIN, SCALE_MAX) } },
                 "width" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { spec.width = x.clamp(0.05, 0.9) } },
                 "dir" => spec.dir = match v.to_ascii_lowercase().as_str() { "u" => pattern::ACROSS_U, "twill" => pattern::TWILL, _ => pattern::ACROSS_V },
+                "turn" => if let Ok(x) = v.parse::<f32>() { spec.turn = snap_turn(x) },
                 _ => {}
             }
         }
@@ -273,7 +290,15 @@ impl Cloth {
     }
 
     /// The pattern coordinates of a point on the card (card units) for one layer.
-    pub fn uv(l: &Layer, p: Vec2) -> [f32; 2] { [p.x / l.period + l.offset[0], p.y / l.period + l.offset[1]] }
+    // roadmap: the point turned by the cloth's turn (about the card's own
+    // origin), then counted in repeats from the layer's offset. Every pattern
+    // coordinate in Tinsel comes through here, so a turned cloth is turned on
+    // elves, animals, barrels and swatches alike.
+    pub fn uv(l: &Layer, p: Vec2) -> [f32; 2] {
+        let [c, s] = l.rot;
+        let q = Vec2::new(p.x * c - p.y * s, p.x * s + p.y * c);
+        [q.x / l.period + l.offset[0], q.y / l.period + l.offset[1]]
+    }
 }
 
 /// The Christmas setts.
@@ -444,6 +469,28 @@ pub fn motif_shapes(m: Motif, ink: [f32; 3]) -> Vec<(Vec<Vec2>, [f32; 3])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turned_cloth_spins_its_pattern_snaps_to_its_stops_and_keeps_its_turn_in_writing() {
+        // a quarter turn carries the across-u direction onto across-v
+        let mut s = Spec::new(Weave::Stripes, &[[0.5, 0.1, 0.1], [0.5, 0.5, 0.5]]);
+        s.turn = 90.0;
+        let c = Cloth::from_spec(s.clone());
+        let l = &c.layers[0];
+        let (a, b) = (Cloth::uv(l, Vec2::new(0.0, 0.0)), Cloth::uv(l, Vec2::new(1.0, 0.0)));
+        assert!((b[0] - a[0]).abs() < 1e-5 && (b[1] - a[1]).abs() > 0.1, "x on the card runs along v once turned a quarter");
+        // unturned: exactly as it always was
+        let plain = Cloth::from_spec(Spec { turn: 0.0, ..s.clone() });
+        assert_eq!(Cloth::uv(&plain.layers[0], Vec2::new(0.3, 0.7)), [0.3 / plain.layers[0].period + plain.layers[0].offset[0], 0.7 / plain.layers[0].period + plain.layers[0].offset[1]]);
+        // snapping: to the nearest of the stops, the odd ones included; wild values to the ends
+        for (t, want) in [(3.0, 5.0), (12.0, 15.0), (87.0, 85.0), (88.0, 90.0), (93.0, 95.0), (178.0, 180.0), (400.0, 180.0), (-20.0, 0.0), (f32::NAN, 0.0)] { assert_eq!(snap_turn(t), want, "{t}"); }
+        // in writing: a turn is kept, a plain cloth never carries one, and an old line reads as no turn
+        assert!(c.recipe().contains("turn=90"), "{}", c.recipe());
+        let back = Cloth::from_recipe(&c.recipe()).unwrap();
+        assert_eq!(back.spec.turn, 90.0);
+        assert_eq!(Cloth::from_recipe("stripes navy cream").unwrap().spec.turn, 0.0);
+        assert_eq!(Cloth::from_recipe("stripes navy cream turn=44").unwrap().spec.turn, 45.0, "a hand-typed turn snaps");
+    }
 
     #[test]
     fn outfits_roll_every_kind_and_stay_under_the_house_limit() {

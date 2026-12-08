@@ -23,6 +23,15 @@ pub mod pattern {
     pub const DIAMONDS: u32 = 5; // a trim: a chain of `alt` diamonds along u
     pub const FROST: u32 = 6;    // polar hoarfrost on a pine tier: `alt` specks, gathering at its edges (draw::frost)
     pub const RAYS: u32 = 7;     // the aurora's feathering: streaks toward `alt` (its own colour, clear), stretched up (draw::rays)
+    // the livery's effects (livery::Effect), each a sheet laid over a part (puppet::fan_fx): from `color` toward
+    // `alt` as its pattern says, in the part's own frame (uv in effect cells, FX_CELL x its scale)
+    pub const FX_FROST: u32 = 8;
+    pub const FX_GLITTER: u32 = 9;
+    pub const FX_FLOCK: u32 = 10;
+    pub const FX_LEAF: u32 = 11;
+    pub const FX_ICE: u32 = 12;
+    pub const FX_IRID: u32 = 13; // (stained glass's old place)
+    pub const FX_CANDY: u32 = 14;
     pub const ACROSS_U: u32 = 0; // stripe directions
     pub const ACROSS_V: u32 = 1;
     pub const TWILL: u32 = 2;
@@ -33,7 +42,7 @@ pub mod pattern {
     }
 }
 
-/// One vertex as the GPU reads it: 40 bytes (a test holds it there).
+/// One vertex as the GPU reads it: 44 bytes (a test holds it there).
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct GpuVertex {
@@ -42,14 +51,15 @@ pub struct GpuVertex {
     pub alt: u32,        // the pattern's second ink, rgba8 (pack_rgba8)
     pub uv: [f32; 2],    // pattern coordinates, in repeats
     pub pattern: u32,    // pattern::*
+    pub fx: u32,         // an effect over the pattern (livery::pack_fx); 0 none
 }
 
 impl GpuVertex {
     pub fn flat(pos: [f32; 2], color: [f32; 4]) -> GpuVertex {
-        GpuVertex { pos, color, alt: 0, uv: [0.0; 2], pattern: pattern::FLAT }
+        GpuVertex { pos, color, alt: 0, uv: [0.0; 2], pattern: pattern::FLAT, fx: 0 }
     }
     pub fn patterned(pos: [f32; 2], color: [f32; 4], alt: [f32; 4], uv: [f32; 2], pattern: u32) -> GpuVertex {
-        GpuVertex { pos, color, alt: pack_rgba8(alt), uv, pattern }
+        GpuVertex { pos, color, alt: pack_rgba8(alt), uv, pattern, fx: 0 }
     }
 }
 
@@ -248,12 +258,21 @@ fn cap_to(o: [f32; 3], m: f32) -> [f32; 3] {
     if top > m { o.map(|x| x * m / top) } else { o }
 }
 
-/// Flakes: a grid warped a little by noise (no ruler edges): (the flake's own random, how near its seam).
-fn flakes(q: [f32; 2]) -> (f32, f32) {
+/// WGSL's fract: always in [0, 1) (Rust's own .fract() keeps the sign, and a part's uv can be negative).
+fn fr(x: f32) -> f32 { x - x.floor() }
+
+/// Cells: a grid warped a little by noise (no ruler edges): (the cell's own random, how far from its seam, 0..0.5).
+fn cells(q: [f32; 2]) -> (f32, f32) {
     let n = 0.65 * vnoise(q[0], q[1]) + 0.35 * vnoise(2.3 * q[0] + 5.1, 2.3 * q[1] + 1.7);
     let w = [q[0] + 0.5 * (n - 0.5), q[1] + 0.5 * (vnoise(q[1] + 3.3, q[0] - 1.9) - 0.5)];
     let r = lattice(w[0].floor() as i32, w[1].floor() as i32);
-    let edge = (w[0].fract()).min(1.0 - w[0].fract()).min(w[1].fract()).min(1.0 - w[1].fract());
+    let (fx, fy) = (fr(w[0]), fr(w[1]));
+    (r, fx.min(1.0 - fx).min(fy).min(1.0 - fy))
+}
+
+/// Flakes: cells with a thin seam: (the flake's own random, how near its seam).
+fn flakes(q: [f32; 2]) -> (f32, f32) {
+    let (r, edge) = cells(q);
     (r, 1.0 - smoothstep(0.0, 0.06, edge))
 }
 
@@ -307,6 +326,18 @@ pub const FROST_CELL: f32 = 0.014;
 /// A frost speck fades to the cover's average only once it's under about a pixel (other patterns fade far sooner).
 pub const FROST_FADE: [f32; 2] = [0.7, 1.4];
 pub const FROST_SHIFT: f32 = 1024.0;
+/// Specks on a lattice: each corner on where its hash falls under `thr`, each its own paleness, blended across
+/// the four corners (as a filtered texture would be). Hoarfrost's grain and the frost effect's, both.
+fn speck_grain(uv: [f32; 2], thr: f32) -> f32 {
+    let (ix, iy) = (uv[0].floor(), uv[1].floor());
+    let (fx, fy) = (uv[0] - ix, uv[1] - iy);
+    let speck = |i: i32, j: i32| if lattice(i, j) < thr { 0.55 + 0.45 * lattice(i + 911, j + 353) } else { 0.0 };
+    let (i, j) = (ix as i32, iy as i32);
+    let top = speck(i, j) + (speck(i + 1, j) - speck(i, j)) * fx;
+    let bot = speck(i, j + 1) + (speck(i + 1, j + 1) - speck(i, j + 1)) * fx;
+    top + (bot - top) * fy
+}
+
 pub fn frost(uv: [f32; 2], pat: u32) -> (f32, f32) {
     let x = uv[0] - FROST_SHIFT * (uv[0] / FROST_SHIFT).round();
     let y = uv[1] - FROST_SHIFT * (uv[1] / FROST_SHIFT).round();
@@ -319,15 +350,125 @@ pub fn frost(uv: [f32; 2], pat: u32) -> (f32, f32) {
     let cover = (edge.max(hem) * 1.15).min(1.0);
     let clump = 0.6 * vnoise(uv[0] / 16.0, uv[1] / 16.0) + 0.4 * vnoise(uv[0] / 8.0 + 5.3, uv[1] / 8.0 + 2.9);
     let thr = 0.25 + 0.5 * clump;
-    let (ix, iy) = (uv[0].floor(), uv[1].floor());
-    let (fx, fy) = (uv[0] - ix, uv[1] - iy);
-    let speck = |i: i32, j: i32| if lattice(i, j) < thr { 0.55 + 0.45 * lattice(i + 911, j + 353) } else { 0.0 };
-    let (i, j) = (ix as i32, iy as i32);
-    let top = speck(i, j) + (speck(i + 1, j) - speck(i, j)) * fx;
-    let bot = speck(i, j + 1) + (speck(i + 1, j + 1) - speck(i, j + 1)) * fx;
-    let grain = top + (bot - top) * fy;
+    let grain = speck_grain(uv, thr);
     let shape = |g: f32| ((g * (0.25 + 1.1 * cover) - 0.1 * (1.0 - cover)).clamp(0.0, 1.0)) * 0.85;
     (shape(grain), shape(0.39))
+}
+
+// ---- the livery's effects (livery::Effect), as patterns on a sheet over a part ----
+
+/// An effect cell at scale 1, in world units (the part's own frame: uv = body point / (FX_CELL x scale)).
+/// (Doubled 12-07: at 0.667 screen scale glitter had faded to a hint of noise. Dustan.)
+pub const FX_CELL: f32 = 0.024;
+/// Effects fade to their average once a cell is under about a pixel (as hoarfrost does).
+pub const FX_FADE: [f32; 2] = [0.7, 1.4];
+
+// roadmap: the frost effect: hoarfrost's grain, all over (no tier shape to
+// gather at): fine specks, and over them coarse soft ones at half the
+// frequency (a lattice shifted away so the two never line up), each under a
+// threshold that clumps slowly, so the frost lies in drifts, not evenly.
+// The fine and the coarse take the larger; that, lifted a touch and held
+// to 0.85, is how far toward the frost's ink. Its average (for a far part)
+// was measured over the lattice: fx_means_are_measured.
+pub const FX_FROST_MEAN: f32 = 0.25;
+pub fn fx_frost(uv: [f32; 2]) -> (f32, f32) {
+    let clump = 0.6 * vnoise(uv[0] / 5.0, uv[1] / 5.0) + 0.4 * vnoise(uv[0] / 2.5 + 5.3, uv[1] / 2.5 + 2.9);
+    let thr = 0.06 + 0.45 * clump;
+    let fine = speck_grain(uv, thr);
+    let coarse = speck_grain([0.5 * uv[0] + 17.1, 0.5 * uv[1] + 3.7], 0.7 * thr);
+    let g = fine.max(0.8 * coarse);
+    // crisp edges: a speck is in or out over a short ramp, its own paleness kept
+    (smoothstep(0.28, 0.42, g) * (0.55 + 0.45 * g).min(1.0) * 0.85, FX_FROST_MEAN)
+}
+
+// roadmap: the other six effects, all in the part's effect cells (uv). The
+// ones that shine (glitter, metal leaf, ice, candy) answer to where the part
+// is on screen (`clip`) and to the clock (`t`): a walking animal's facets
+// turn as it crosses the view, a standing one's still twinkle slowly (Dustan,
+// session 4's end: "respond to angle and movement"). Each returns (how far
+// from the sheet's ground toward its ink, its average for a far part).
+//   glitter: flakes 1.6 to a cell, each a facet turning with place and time,
+//     a faint glow, a bright glint near its turn's peak, and a few that spark
+//     for a sixth of a second; seams dimmed.
+//   flock: velvet's nap: two octaves of soft noise and a fibre speckle (no
+//     shine: flock is matte).
+//   metal leaf: leaves 0.3 to a cell (gilding squares), the light sweeping
+//     across the whole part as it turns, each leaf tilted a little its own
+//     way; seams fall to the dark ground (where the leaves meet).
+//   ice: big cracked plates (0.45 to a cell), thin bright cracks, and a sheen
+//     band travelling across the whole part with place and time.
+//   iridescent: a thin film (soap bubble, oil on a puddle, the craft drawer's
+//     iridescent cellophane): how much shows sweeps broadly with place and
+//     time, and its colour (film, from irid_phase: the film's thickness as a
+//     slow swirl, plus where the part is and how it's turned) slides through
+//     the interference order as it moves. Subtle: the ink is the part's
+//     own colour tinted, never a lamp of its own (our sky is dim).
+//   hard candy: a narrow glossy streak sliding across with place and time, and
+//     here and there a round specular spot.
+// Their averages, measured over place and time: fx_means_are_measured.
+pub const FX_GLITTER_MEAN: f32 = 0.34;
+pub const FX_FLOCK_MEAN: f32 = 0.50;
+pub const FX_LEAF_MEAN: f32 = 0.43;
+pub const FX_ICE_MEAN: f32 = 0.22;
+pub const FX_IRID_MEAN: f32 = 0.55;
+pub const FX_CANDY_MEAN: f32 = 0.19;
+pub fn fx_glitter(uv: [f32; 2], clip: [f32; 2], t: f32) -> (f32, f32) {
+    let q = [uv[0] * 1.6, uv[1] * 1.6];
+    let (r, edge) = cells(q);
+    let seam = 1.0 - smoothstep(0.0, 0.06, edge);
+    let facet = (0.5 + 0.5 * (std::f32::consts::TAU * r + 2.2 * clip[0] + 1.3 * clip[1] + 0.6 * t).cos()).powf(3.0);
+    let glint = facet.powf(10.0);
+    let tick = (t * 6.0).floor() as i32;
+    let spark = if lattice(q[0].floor() as i32 + 7919 * tick, q[1].floor() as i32) > 0.985 { 1.0 } else { 0.0 };
+    ((0.18 + 0.35 * facet + 0.6 * glint + spark).min(1.0) * (1.0 - 0.5 * seam), FX_GLITTER_MEAN)
+}
+pub fn fx_flock(uv: [f32; 2]) -> (f32, f32) {
+    let n = 0.6 * vnoise(0.7 * uv[0], 0.7 * uv[1]) + 0.4 * vnoise(1.9 * uv[0] + 3.1, 1.9 * uv[1] + 7.7);
+    let fibre = lattice((3.0 * uv[0]).floor() as i32, (3.0 * uv[1]).floor() as i32);
+    (0.25 + 0.35 * n + 0.15 * fibre, FX_FLOCK_MEAN)
+}
+pub fn fx_leaf(uv: [f32; 2], clip: [f32; 2], t: f32) -> (f32, f32) {
+    let (r, edge) = cells([0.3 * uv[0], 0.3 * uv[1]]);
+    let seam = 1.0 - smoothstep(0.0, 0.04, edge);
+    // a broad sweep across the whole part (metal reads by its gradient), each leaf tilted a little its own way
+    let tilt = 0.5 + 0.5 * (std::f32::consts::TAU * 0.35 * r + 0.04 * (uv[0] + uv[1]) + 1.6 * clip[0] + 0.9 * clip[1] + 0.25 * t).cos();
+    ((0.15 + 0.75 * tilt * tilt + 0.5 * tilt.powf(16.0)).clamp(0.0, 1.0) * (1.0 - 0.85 * seam), FX_LEAF_MEAN)
+}
+pub fn fx_ice(uv: [f32; 2], clip: [f32; 2], t: f32) -> (f32, f32) {
+    let (_, edge) = cells([0.45 * uv[0], 0.45 * uv[1]]);
+    let crack = 1.0 - smoothstep(0.0, 0.04, edge);
+    let s = fr(0.03 * uv[0] + 0.05 * uv[1] + 0.25 * clip[0] + 0.05 * t);
+    let band = smoothstep(0.0, 0.08, s) * (1.0 - smoothstep(0.08, 0.2, s));
+    ((0.1 + 0.6 * crack + 0.7 * band).clamp(0.0, 1.0), FX_ICE_MEAN)
+}
+pub fn fx_irid(uv: [f32; 2], clip: [f32; 2], t: f32) -> (f32, f32) {
+    let s = 0.5 + 0.5 * (std::f32::consts::TAU * (0.015 * (uv[0] + uv[1]) + 0.7 * clip[0] + 0.06 * t)).cos();
+    (0.35 + 0.4 * s, FX_IRID_MEAN)
+}
+/// Where in the film's colour order a point of an iridescent sheet is (one turn of it per unit).
+pub fn irid_phase(uv: [f32; 2], clip: [f32; 2], t: f32) -> f32 {
+    0.012 * (0.6 * uv[0] + uv[1]) + 0.6 * vnoise(0.12 * uv[0], 0.12 * uv[1]) + 0.45 * clip[0] + 0.3 * clip[1] + 0.04 * t
+}
+/// The ink an iridescent sheet leads to up close: `ink`'s colour tinted through the film's order at `phase`
+/// (gold, magenta, blue, green, round again), its brightness kept near the ink's own.
+pub fn film(ink: [f32; 3], phase: f32) -> [f32; 3] {
+    let tau = std::f32::consts::TAU;
+    [0.0f32, 0.33, 0.67].map(|o| 0.5 + 0.5 * (tau * (phase + o)).cos()).iter().zip(ink).map(|(f, c)| (c * (0.55 + 0.9 * f)).min(1.0)).collect::<Vec<_>>().try_into().unwrap()
+}
+pub fn fx_candy(uv: [f32; 2], clip: [f32; 2], t: f32) -> (f32, f32) {
+    let d = fr(0.02 * (uv[0] - uv[1]) + 0.35 * clip[0] + 0.04 * t) - 0.5;
+    let streak = (-d * d / 0.0025).exp();
+    let (cx, cy) = (0.5 * uv[0], 0.5 * uv[1]);
+    let on = lattice(cx.floor() as i32 + 77, cy.floor() as i32 + 13) > 0.97;
+    let (fx, fy) = (fr(cx) - 0.5, fr(cy) - 0.5);
+    let spot = if on { 1.0 - smoothstep(0.12, 0.18, (fx * fx + fy * fy).sqrt()) } else { 0.0 };
+    ((0.12 + 0.8 * streak + spot).clamp(0.0, 1.0), FX_CANDY_MEAN)
+}
+
+/// The pixel sizes (in effect cells) between which an effect eases to its average: glitter's flakes are
+/// finer than a cell, so it goes sooner.
+pub fn fx_fade(id: u32) -> [f32; 2] {
+    match id { pattern::FX_GLITTER => [0.45, 0.9], _ => FX_FADE }
 }
 
 // roadmap: the aurora's rays (user, session 3, Friday night: "a perlin noise
@@ -470,8 +611,78 @@ impl Sieve {
     }
 }
 
+// roadmap: keep only what's above a line: every triangle drawn since index
+// `i0` is clipped to y >= `floor` (clip space), as a fox's front half is
+// below the snow it dove into. Each triangle is cut against the line
+// (Sutherland-Hodgman on three corners: what's above stays, a corner below
+// is replaced where its edges cross the line, so a triangle becomes nothing,
+// itself, or a fan of up to four corners). New corners take their colours,
+// pattern coordinates and print ink in proportion along the edge; their
+// pattern code, effect and tag from the corner above (constant over a fill).
+// The old triangles' indices are dropped; their vertices stay, unreferenced.
+pub fn clip_below(geo: &mut VertexBuffers<GpuVertex, u32>, i0: usize, floor: f32) {
+    let tris: Vec<[GpuVertex; 3]> = geo.indices[i0..].chunks_exact(3).map(|t| std::array::from_fn(|j| geo.vertices[t[j] as usize])).collect();
+    geo.indices.truncate(i0);
+    let cut = |a: &GpuVertex, b: &GpuVertex| {
+        let t = (floor - a.pos[1]) / (b.pos[1] - a.pos[1]);
+        let mix = |x: f32, y: f32| x + (y - x) * t;
+        let ua = std::array::from_fn::<f32, 4, _>(|i| ((a.alt >> (8 * i)) & 255) as f32 / 255.0);
+        let ub = std::array::from_fn::<f32, 4, _>(|i| ((b.alt >> (8 * i)) & 255) as f32 / 255.0);
+        GpuVertex {
+            pos: [mix(a.pos[0], b.pos[0]), floor],
+            color: std::array::from_fn(|i| mix(a.color[i], b.color[i])),
+            alt: pack_rgba8(std::array::from_fn(|i| mix(ua[i], ub[i]))),
+            uv: [mix(a.uv[0], b.uv[0]), mix(a.uv[1], b.uv[1])],
+            pattern: a.pattern,
+            fx: a.fx,
+        }
+    };
+    for t in tris {
+        let mut out: Vec<GpuVertex> = Vec::with_capacity(4);
+        for j in 0..3 {
+            let (a, b) = (&t[j], &t[(j + 1) % 3]);
+            let (ina, inb) = (a.pos[1] >= floor, b.pos[1] >= floor);
+            if ina { out.push(*a); }
+            if ina != inb { let mut v = cut(a, b); let keep = if ina { a } else { b }; v.pattern = keep.pattern; v.fx = keep.fx; out.push(v); }
+        }
+        if out.len() < 3 { continue; }
+        let n = geo.vertices.len() as u32;
+        geo.vertices.extend_from_slice(&out);
+        for k in 1..out.len() as u32 - 1 { geo.indices.extend_from_slice(&[n, n + k, n + k + 1]); }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // roadmap: each effect's stated far average (what a part too small to
+    // show its pattern fades to) against its pattern's real average, sampled
+    // across a wide stretch of its lattice: they must agree to within 0.02,
+    // or a far actor brightens or dims as it fades.
+    #[test]
+    fn fx_means_are_measured() {
+        // (the moving ones sampled over place on screen and time too; the lattice spans negative uv as parts do)
+        type Fx = fn([f32; 2], [f32; 2], f32) -> (f32, f32);
+        let fxs: [(&str, Fx); 7] = [
+            ("frost", |u, _, _| fx_frost(u)), ("glitter", fx_glitter), ("flock", |u, _, _| fx_flock(u)), ("metal leaf", fx_leaf),
+            ("ice", fx_ice), ("iridescent", fx_irid), ("hard candy", fx_candy),
+        ];
+        let mut off = vec![];
+        for (name, f) in fxs {
+            let (n, mut sum, mut said) = (600, 0.0f64, 0.0);
+            for j in 0..n { for i in 0..n {
+                let clip = [fr(i as f32 * 0.0137 + j as f32 * 0.0071) * 2.0 - 1.0, fr(j as f32 * 0.0113) * 2.0 - 1.0];
+                let t = (i * 7 + j * 13) as f32 * 0.0371;
+                let (k, m) = f([i as f32 * 0.37 - 111.13, j as f32 * 0.41 - 123.29], clip, t);
+                sum += k as f64;
+                said = m;
+            } }
+            let real = (sum / (n * n) as f64) as f32;
+            eprintln!("{name}: measured {real:.3}, stated {said:.3}");
+            if (real - said).abs() >= 0.02 { off.push(format!("{name}: the far average says {said}, the pattern averages {real:.3}")); }
+        }
+        assert!(off.is_empty(), "{off:?}");
+    }
+
     #[test]
     fn the_bulb_dim_changes_nothing_and_bright_keeps_to_its_roles() {
         use super::{grade, role};
@@ -515,12 +726,30 @@ mod tests {
     use lyon::tessellation::{BuffersBuilder, StrokeOptions, StrokeTessellator};
 
     #[test]
-    fn the_vertex_is_forty_bytes_in_the_shader_s_order() {
-        assert_eq!(std::mem::size_of::<GpuVertex>(), 40);
+    fn clipping_keeps_exactly_what_is_above_the_line() {
+        let mut geo = VertexBuffers::new();
+        let v = |x: f32, y: f32| GpuVertex::flat([x, y], [y, 0.5, 0.5, 1.0]);
+        geo.vertices.extend([v(0.0, 0.0), v(1.0, 0.0), v(0.0, 1.0), v(5.0, -2.0), v(6.0, -2.0), v(5.0, -1.0)]);
+        geo.indices.extend([0, 1, 2, 3, 4, 5]);
+        clip_below(&mut geo, 0, 0.5);
+        let area: f32 = geo.indices.chunks_exact(3).map(|t| {
+            let [a, b, c] = [0, 1, 2].map(|j| geo.vertices[t[j] as usize].pos);
+            for p in [a, b, c] { assert!(p[1] >= 0.5 - 1e-6, "nothing below the line"); }
+            0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs()
+        }).sum();
+        assert!((area - 0.125).abs() < 1e-5, "the corner above the line, a quarter of the triangle: {area}");
+        let cut = geo.vertices.iter().find(|v| (v.pos[1] - 0.5).abs() < 1e-6).unwrap();
+        assert!((cut.color[0] - 0.5).abs() < 1e-5, "a new corner's colour is taken along its edge");
+    }
+
+    #[test]
+    fn the_vertex_is_forty_four_bytes_in_the_shader_s_order() {
+        assert_eq!(std::mem::size_of::<GpuVertex>(), 44);
         let v = GpuVertex::flat([1.0, 2.0], [0.1, 0.2, 0.3, 0.4]);
         let base = &v as *const GpuVertex as usize;
         let at = |p: *const u8| p as usize - base;
-        assert_eq!((at(v.color.as_ptr() as *const u8), at(&v.alt as *const u32 as *const u8), at(v.uv.as_ptr() as *const u8), at(&v.pattern as *const u32 as *const u8)), (8, 24, 28, 36));
+        assert_eq!((at(v.color.as_ptr() as *const u8), at(&v.alt as *const u32 as *const u8), at(v.uv.as_ptr() as *const u8), at(&v.pattern as *const u32 as *const u8), at(&v.fx as *const u32 as *const u8)), (8, 24, 28, 36, 40));
+        assert_eq!(v.fx, 0, "no effect unless asked");
         assert_eq!(v.pattern, pattern::FLAT);
     }
 

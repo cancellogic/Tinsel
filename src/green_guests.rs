@@ -76,6 +76,12 @@ impl Guests {
     }
 }
 
+#[cfg(test)]
+impl Guests {
+    /// The fox and the muskox, due now (a test that needs them on stage can't wait on their dice).
+    pub(super) fn hurry(&mut self) { self.next_fox = 0.0; self.next_musk = 0.0; }
+}
+
 /// A muskox's place in the worry ring: round the middle, facing out.
 fn ring_spot(mid: Vec2, k: usize) -> (Vec2, f32) {
     let a = (k as f32 + 0.5) * std::f32::consts::TAU / MUSK_N as f32;

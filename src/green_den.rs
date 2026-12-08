@@ -415,12 +415,12 @@ impl Green {
         let eyes = e.p.eyes();
         let Some(neck) = e.p.screen_of(&self.cam, [eyes[0], eyes[1] - 0.17 * e.p.height(), eyes[2]]) else { return };
         let (Some(a), Some(b)) = (self.cam.project(e.p.at.x, 0.0, e.p.at.y), self.cam.project(e.p.at.x, 1.0, e.p.at.y)) else { return };
-        let mut k = crate::penguin::Kit { geo, c: a, unit: 0.8 * (b.y - a.y).abs(), dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz: crate::ground::haze(e.p.at.y) * 0.9, far: crate::ground::far_snow(), fade: 1.0, h: 1.0, over: 0.0, pass: 0 };
+        let mut k = crate::penguin::Kit { shop: crate::livery::PaintShop::stock_ref(), geo, c: a, unit: 0.8 * (b.y - a.y).abs(), dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz: crate::ground::haze(e.p.at.y) * 0.9, far: crate::ground::far_snow(), fade: 1.0, h: 1.0, over: 0.0, pass: 0 };
         crate::penguin::crook(&mut k, neck, ((self.now - since) / HOOK_IN).min(1.0), side);
     }
 
     pub(in crate::green) fn draw_den(&self, geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32) {
-        if let Some(at) = self.bears.den.at { crate::bear::draw_den(geo, &self.cam, aspect, at, self.bears.den.base); }
+        if let Some(at) = self.bears.den.at { crate::bear::draw_den(geo, &self.cam, aspect, at, self.bears.den.base, &self.shop); }
     }
     /// The den's depth for drawing (a bear in its mouth is just in front).
     pub(in crate::green) fn den_z(&self) -> Option<f32> { self.bears.den.at.map(|a| a.y + 0.3) }

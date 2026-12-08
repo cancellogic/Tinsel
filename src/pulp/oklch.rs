@@ -134,6 +134,28 @@ pub fn rim(n: usize) -> Vec<Lch> {
 }
 
 /// The shortest signed turn from hue `from` to hue `to`, in -PI..PI.
+// roadmap: a colour nudged by a tint (session 3's skin tint; session 4's
+// baubles, "like we used on skin tone with a modifier color that shifted
+// everything"): its own lightness kept, its hue turned toward the tint's and
+// its chroma moved toward TINT_C, both by the tint's strength (0: itself; 1:
+// the tint's hue, its own lightness). Under the house ceiling.
+pub const TINT_C: f32 = 0.15;
+pub fn tinted(rgb: [f32; 3], hue: f32, strength: f32) -> [f32; 3] {
+    let s = strength.clamp(0.0, 1.0);
+    let b = Lch::of(rgb);
+    let out = Lch { l: b.l, c: b.c + (TINT_C - b.c) * s, h: b.h + hue_turn(b.h, hue) * s }.into_gamut().rgb();
+    let top = out[0].max(out[1]).max(out[2]);
+    if top > 0.61 { out.map(|x| x * 0.61 / top) } else { out }
+}
+
+/// The tint under a point on a tint disc at `c`, radius `r`: the angle is the hue, the distance out the
+/// strength; near the middle (under a tenth) no tint at all.
+pub fn tint_at(c: crate::sim::Vec2, r: f32, p: crate::sim::Vec2) -> Option<(f32, f32)> {
+    let v = p.sub(c);
+    let s = (v.len() / r).min(1.0);
+    (s >= 0.1).then(|| (v.y.atan2(v.x).rem_euclid(TAU), s))
+}
+
 pub fn hue_turn(from: f32, to: f32) -> f32 {
     (to - from + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI
 }

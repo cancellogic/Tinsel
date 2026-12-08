@@ -90,14 +90,7 @@ impl ElfDesign {
     // the house ceiling.
     /// The skin with its tint, if any.
     pub fn skin_shown(&self) -> [f32; 3] {
-        use crate::pulp::oklch::{hue_turn, Lch};
-        const TINT_C: f32 = 0.15;
-        let Some((h, s)) = self.skin_tint else { return self.skin };
-        let s = s.clamp(0.0, 1.0);
-        let b = Lch::of(self.skin);
-        let rgb = Lch { l: b.l, c: b.c + (TINT_C - b.c) * s, h: b.h + hue_turn(b.h, h) * s }.into_gamut().rgb();
-        let top = rgb[0].max(rgb[1]).max(rgb[2]);
-        if top > 0.61 { rgb.map(|x| x * 0.61 / top) } else { rgb }
+        match self.skin_tint { Some((h, s)) => crate::pulp::oklch::tinted(self.skin, h, s), None => self.skin }
     }
 
     /// The elf as a puppet on stage at `at` (ground x, z).

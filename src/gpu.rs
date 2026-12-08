@@ -50,7 +50,9 @@ impl Refusal {
 //   3 dots: a disc of radius 0.28 in each cell;
 //   4 zigzag (a trim): a line of the given thickness zigzagging along u,
 //     between v 0.25 and 0.75;
-//   5 diamonds (a trim): a chain of diamonds along u, centred in v.
+//   5 diamonds (a trim): a chain of diamonds along u, centred in v;
+//   6 hoarfrost on a pine tier, 7 the aurora's rays (draw.rs has their roadmaps);
+//   8.. the livery's effects, each a sheet over a part (draw.rs: fx_*).
 // Edges are softened over one pixel (fwidth of uv). Finer than about two
 // pixels a repeat, a pattern only shimmers, so it eases to its average
 // coverage. fwidth is taken first, before any branch: derivatives need every
@@ -60,6 +62,13 @@ impl Refusal {
 // pattern code's top byte (the face), uv (its anchor), and the `look`
 // uniform (mode, clock, aspect, strength).
 const SHADER: &str = r#"
+// the effects' far averages (draw::FX_*_MEAN; gpu::tests checks these lines against them)
+const FXM_GLITTER: f32 = 0.34;
+const FXM_FLOCK: f32 = 0.50;
+const FXM_LEAF: f32 = 0.43;
+const FXM_ICE: f32 = 0.22;
+const FXM_IRID: f32 = 0.55;
+const FXM_CANDY: f32 = 0.19;
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) color: vec4<f32>,
@@ -67,6 +76,7 @@ struct VsOut {
     @location(2) uv: vec2<f32>,
     @location(3) @interpolate(flat) pattern: u32,
     @location(4) clip: vec2<f32>,
+    @location(5) @interpolate(flat) fx: u32,   // livery::pack_fx: the effect over the pattern (read by the effects to come)
 };
 
 struct Look { mode: f32, time: f32, aspect: f32, strength: f32, bright: f32, p0: f32, p1: f32, p2: f32 };
@@ -136,6 +146,90 @@ fn frost(uv: vec2<f32>, pat: u32) -> vec2<f32> {
     return vec2<f32>(k, mean);
 }
 
+// draw::speck_grain, in step
+fn speck(a: i32, b: i32, thr: f32) -> f32 {
+    if (lattice(a, b) < thr) { return 0.55 + 0.45 * lattice(a + 911, b + 353); }
+    return 0.0;
+}
+fn speck_grain(uv: vec2<f32>, thr: f32) -> f32 {
+    let i = floor(uv);
+    let f = uv - i;
+    let ix = i32(i.x);
+    let iy = i32(i.y);
+    let top = mix(speck(ix, iy, thr), speck(ix + 1, iy, thr), f.x);
+    let bot = mix(speck(ix, iy + 1, thr), speck(ix + 1, iy + 1, thr), f.x);
+    return mix(top, bot, f.y);
+}
+
+// draw::fx_frost, in step (FX_FROST_MEAN 0.25)
+fn fx_frost(uv: vec2<f32>) -> vec2<f32> {
+    let clump = 0.6 * vnoise(uv / 5.0) + 0.4 * vnoise(uv / 2.5 + vec2<f32>(5.3, 2.9));
+    let thr = 0.06 + 0.45 * clump;
+    let fine = speck_grain(uv, thr);
+    let coarse = speck_grain(0.5 * uv + vec2<f32>(17.1, 3.7), 0.7 * thr);
+    let g = max(fine, 0.8 * coarse);
+    return vec2<f32>(smoothstep(0.28, 0.42, g) * min(0.55 + 0.45 * g, 1.0) * 0.85, 0.25);
+}
+
+// draw::cells, in step: (the cell's random, how far from its seam)
+fn cells(q: vec2<f32>) -> vec2<f32> {
+    let n = 0.65 * vnoise(q) + 0.35 * vnoise(2.3 * q + vec2<f32>(5.1, 1.7));
+    let w = vec2<f32>(q.x + 0.5 * (n - 0.5), q.y + 0.5 * (vnoise(vec2<f32>(q.y + 3.3, q.x - 1.9)) - 0.5));
+    let r = lattice(i32(floor(w.x)), i32(floor(w.y)));
+    let fw = fract(w);
+    return vec2<f32>(r, min(min(fw.x, 1.0 - fw.x), min(fw.y, 1.0 - fw.y)));
+}
+
+// draw::fx_glitter and the rest, in step (their means: draw::FX_*_MEAN)
+fn fx_glitter(uv: vec2<f32>, clip: vec2<f32>, t: f32) -> vec2<f32> {
+    let q = uv * 1.6;
+    let c = cells(q);
+    let seam = 1.0 - smoothstep(0.0, 0.06, c.y);
+    let facet = pow(0.5 + 0.5 * cos(6.2831853 * c.x + 2.2 * clip.x + 1.3 * clip.y + 0.6 * t), 3.0);
+    let glint = pow(facet, 10.0);
+    let tick = i32(floor(t * 6.0));
+    var spark = 0.0;
+    if (lattice(i32(floor(q.x)) + 7919 * tick, i32(floor(q.y))) > 0.985) { spark = 1.0; }
+    return vec2<f32>(min(0.18 + 0.35 * facet + 0.6 * glint + spark, 1.0) * (1.0 - 0.5 * seam), FXM_GLITTER);
+}
+fn fx_flock(uv: vec2<f32>) -> vec2<f32> {
+    let n = 0.6 * vnoise(0.7 * uv) + 0.4 * vnoise(1.9 * uv + vec2<f32>(3.1, 7.7));
+    let fibre = lattice(i32(floor(3.0 * uv.x)), i32(floor(3.0 * uv.y)));
+    return vec2<f32>(0.25 + 0.35 * n + 0.15 * fibre, FXM_FLOCK);
+}
+fn fx_leaf(uv: vec2<f32>, clip: vec2<f32>, t: f32) -> vec2<f32> {
+    let c = cells(0.3 * uv);
+    let seam = 1.0 - smoothstep(0.0, 0.04, c.y);
+    let tilt = 0.5 + 0.5 * cos(6.2831853 * 0.35 * c.x + 0.04 * (uv.x + uv.y) + 1.6 * clip.x + 0.9 * clip.y + 0.25 * t);
+    return vec2<f32>(clamp(0.15 + 0.75 * tilt * tilt + 0.5 * pow(tilt, 16.0), 0.0, 1.0) * (1.0 - 0.85 * seam), FXM_LEAF);
+}
+fn fx_ice(uv: vec2<f32>, clip: vec2<f32>, t: f32) -> vec2<f32> {
+    let c = cells(0.45 * uv);
+    let crack = 1.0 - smoothstep(0.0, 0.04, c.y);
+    let s = fract(0.03 * uv.x + 0.05 * uv.y + 0.25 * clip.x + 0.05 * t);
+    let band = smoothstep(0.0, 0.08, s) * (1.0 - smoothstep(0.08, 0.2, s));
+    return vec2<f32>(clamp(0.1 + 0.6 * crack + 0.7 * band, 0.0, 1.0), FXM_ICE);
+}
+fn fx_irid(uv: vec2<f32>, clip: vec2<f32>, t: f32) -> vec2<f32> {
+    let s = 0.5 + 0.5 * cos(6.2831853 * (0.015 * (uv.x + uv.y) + 0.7 * clip.x + 0.06 * t));
+    return vec2<f32>(0.35 + 0.4 * s, FXM_IRID);
+}
+fn irid_phase(uv: vec2<f32>, clip: vec2<f32>, t: f32) -> f32 {
+    return 0.012 * (0.6 * uv.x + uv.y) + 0.6 * vnoise(0.12 * uv) + 0.45 * clip.x + 0.3 * clip.y + 0.04 * t;
+}
+fn film(ink: vec3<f32>, phase: f32) -> vec3<f32> {
+    let f = 0.5 + 0.5 * cos(6.2831853 * (vec3<f32>(phase) + vec3<f32>(0.0, 0.33, 0.67)));
+    return min(ink * (vec3<f32>(0.55) + 0.9 * f), vec3<f32>(1.0));
+}
+fn fx_candy(uv: vec2<f32>, clip: vec2<f32>, t: f32) -> vec2<f32> {
+    let d = fract(0.02 * (uv.x - uv.y) + 0.35 * clip.x + 0.04 * t) - 0.5;
+    let streak = exp(-d * d / 0.0025);
+    let cc = 0.5 * uv;
+    var spot = 0.0;
+    if (lattice(i32(floor(cc.x)) + 77, i32(floor(cc.y)) + 13) > 0.97) { spot = 1.0 - smoothstep(0.12, 0.18, length(fract(cc) - vec2<f32>(0.5, 0.5))); }
+    return vec2<f32>(clamp(0.12 + 0.8 * streak + spot, 0.0, 1.0), FXM_CANDY);
+}
+
 // draw::rays, in step (RAY_DEPTH 0.7; RAY_HEM 6 x RAY_UP 0.08 = 0.48)
 fn rays(uv: vec2<f32>) -> vec2<f32> {
     let n = 0.65 * vnoise(uv) + 0.35 * vnoise(uv * 2.3 + vec2<f32>(7.1, 3.7));
@@ -166,13 +260,14 @@ fn glitter(c: vec4<f32>, q: vec2<f32>, clip: vec2<f32>, k: vec4<f32>) -> vec4<f3
 
 @vertex
 fn vs_main(@location(0) pos: vec2<f32>, @location(1) color: vec4<f32>, @location(2) alt: u32,
-           @location(3) uv: vec2<f32>, @location(4) pattern: u32) -> VsOut {
+           @location(3) uv: vec2<f32>, @location(4) pattern: u32, @location(5) fx: u32) -> VsOut {
     var o: VsOut;
     o.pos = vec4<f32>(pos, 0.0, 1.0);   // positions already in clip space
     o.color = color;
     o.alt = alt;
     o.uv = uv;
     o.pattern = pattern;
+    o.fx = fx;
     o.clip = pos;
     return o;
 }
@@ -256,10 +351,19 @@ fn paint(in: VsOut) -> vec4<f32> {
         }
         case 6u: { let fr = frost(in.uv, in.pattern); k = fr.x; mean = fr.y; fade = vec2<f32>(0.7, 1.4); } // draw::FROST_FADE
         case 7u: { let r = rays(in.uv); k = r.x; mean = r.y; fade = vec2<f32>(0.7, 1.4); } // draw::RAY_FADE
+        case 8u: { let r = fx_frost(in.uv); k = r.x; mean = r.y; fade = vec2<f32>(0.7, 1.4); } // draw::FX_FADE
+        case 9u: { let r = fx_glitter(in.uv, in.clip, look.time); k = r.x; mean = r.y; fade = vec2<f32>(0.45, 0.9); } // draw::fx_fade
+        case 10u: { let r = fx_flock(in.uv); k = r.x; mean = r.y; fade = vec2<f32>(0.7, 1.4); }
+        case 11u: { let r = fx_leaf(in.uv, in.clip, look.time); k = r.x; mean = r.y; fade = vec2<f32>(0.7, 1.4); }
+        case 12u: { let r = fx_ice(in.uv, in.clip, look.time); k = r.x; mean = r.y; fade = vec2<f32>(0.7, 1.4); }
+        case 13u: { let r = fx_irid(in.uv, in.clip, look.time); k = r.x; mean = r.y; fade = vec2<f32>(0.7, 1.4); }
+        case 14u: { let r = fx_candy(in.uv, in.clip, look.time); k = r.x; mean = r.y; fade = vec2<f32>(0.7, 1.4); }
         default: { mean = 0.0; }
     }
     let fine = smoothstep(fade.x, fade.y, e);
-    return shine(mix(in.color, unpack4x8unorm(in.alt), mix(k, mean, fine)), in);
+    var ink = unpack4x8unorm(in.alt);
+    if (id == 13u) { ink = vec4<f32>(mix(film(ink.rgb, irid_phase(in.uv, in.clip, look.time)), ink.rgb, fine), ink.a); } // draw::film: the tint up close, plain far off
+    return shine(mix(in.color, ink, mix(k, mean, fine)), in);
 }
 "#;
 
@@ -394,9 +498,9 @@ impl Gpu {
             bind_group_layouts: &[Some(&look_layout)],
             immediate_size: 0,
         });
-        // pos, color, alt, uv, pattern: offsets 0, 8, 24, 28, 36 (40 bytes; a test holds GpuVertex to it)
-        const ATTRS: [wgpu::VertexAttribute; 5] =
-            wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4, 2 => Uint32, 3 => Float32x2, 4 => Uint32];
+        // pos, color, alt, uv, pattern, fx: offsets 0, 8, 24, 28, 36, 40 (44 bytes; a test holds GpuVertex to it)
+        const ATTRS: [wgpu::VertexAttribute; 6] =
+            wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4, 2 => Uint32, 3 => Float32x2, 4 => Uint32, 5 => Uint32];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipeline"),
             layout: Some(&layout),
@@ -633,6 +737,20 @@ impl Gpu {
 mod tests {
     use super::*;
 
+    // roadmap: the effects' far averages are written twice, in draw.rs and
+    // at the shader's top (FXM_*): each line there must say what draw says.
+    #[test]
+    fn the_shader_knows_each_effects_far_average() {
+        for (name, v) in [("GLITTER", crate::draw::FX_GLITTER_MEAN), ("FLOCK", crate::draw::FX_FLOCK_MEAN), ("LEAF", crate::draw::FX_LEAF_MEAN),
+                          ("ICE", crate::draw::FX_ICE_MEAN), ("IRID", crate::draw::FX_IRID_MEAN), ("CANDY", crate::draw::FX_CANDY_MEAN)] {
+            let line = SHADER.lines().find(|l| l.starts_with(&format!("const FXM_{name}: f32 = "))).unwrap_or_else(|| panic!("FXM_{name} in the shader"));
+            let said: f32 = line.rsplit("= ").next().unwrap().trim_end_matches(';').parse().unwrap();
+            assert!((said - v).abs() < 1e-6, "FXM_{name}: the shader says {said}, draw.rs {v}");
+        }
+        let frost = SHADER.lines().find(|l| l.contains("min(0.55 + 0.45 * g, 1.0) * 0.85, ")).expect("fx_frost's return");
+        assert!(frost.contains(&format!("{:.2})", crate::draw::FX_FROST_MEAN)), "fx_frost's mean in the shader: {frost}");
+    }
+
     // roadmap: parse SHADER as wgpu would, validate it with every capability
     // switched on (a real adapter grants fewer, but none of ours are exotic),
     // then check the vertex stage reads exactly GpuVertex's five attributes.
@@ -647,7 +765,7 @@ mod tests {
             Some(naga::Binding::Location { location, .. }) => Some(location),
             _ => None,
         }).collect();
-        assert_eq!(locations, vec![0, 1, 2, 3, 4], "the pipeline's vertex_attr_array names these five");
+        assert_eq!(locations, vec![0, 1, 2, 3, 4, 5], "the pipeline's vertex_attr_array names these six");
         assert!(module.entry_points.iter().any(|e| e.name == "fs_main"));
     }
 }

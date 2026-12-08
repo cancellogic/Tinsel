@@ -87,6 +87,7 @@ use green_bear::Bears;
 use crate::puppet::Puppet;
 use crate::scene::{horizon, Prefs, Scene, Snowfall, Yard};
 use std::{cell::RefCell, rc::Rc};
+use crate::livery::{PinePart, Species};
 use crate::sim::{Rng, Vec2};
 
 const ZOOM_HOME: f32 = 1.0 / 8.0;
@@ -351,8 +352,13 @@ const LOOK_UP_EASE: f32 = 8.0;
 const LOOK_UP_DIP: f32 = 0.09;
 /// and the zoom let out by this share.
 const LOOK_UP_BACK: f32 = 0.1;
-/// The aurora yard looks up at the sky: its horizon this much lower again (screen units), the ridge along the foot.
+/// The aurora yard looks up at the sky: its horizon this much lower again (screen units), the ridge along the foot...
 const AURORA_YARD_DIP: f32 = 1.75;
+/// ...or, with PULP's camera set level (]), only this much: about a third of the screen trees and hills (Dustan,
+/// 12-07: it was 85% sky either way).
+const AURORA_YARD_DIP_LEVEL: f32 = 1.45;
+/// The yard's dip eases to a new setting over about this long (s): the ] key's swing, not a jump.
+const YARD_DIP_EASE: f32 = 2.5;
 /// The tour's passage: the horizon lowered this much more at the top (screen units: the land and its mountains gone)...
 const TRAVEL_DIP: f32 = 5.0;
 /// ...over this first (and last) share of the passage.
@@ -360,8 +366,12 @@ const TRAVEL_UP: f32 = 0.38;
 const AURORA_YARD_TOP: f32 = 92.0; // the aurora yard looks up about to the zenith (degrees at the screen's top; the others ALT_TOP)
 
 pub struct Green {
+    shop: std::rc::Rc<crate::livery::PaintShop>, // how every species' parts are finished (the tuner's; livery files)
+    marks: std::cell::RefCell<Option<Vec<crate::scene::Mark>>>, // while the Space picker asks: whose triangles are whose (draw_marked)
     brush_prev: std::collections::HashMap<u64, Vec2>, // where each mover was last frame (who's moving, for brushing past pines)
     snow: Snowfall,
+    sky_weather: crate::flake::SkyWeather, // looking up: a lull, big paper flakes, or a share of the tiny snow (rolled every 30 s)
+    paper: crate::flake::PaperFall,        // the big cut-paper flakes, near the camera
     ground: Ground,
     seed: u64,
     grove: Grove,
@@ -389,6 +399,7 @@ pub struct Green {
     face: f32,       // which way this screen looks into the shared sky (degrees round from the lead's)
     floor: Option<f32>, // this screen's skyline (smoothed): the aurora hangs from it (each screen its own mountains)
     yard: Yard,      // which yard this is (YARDS_PLAN.md): who lives here
+    yard_dip: f32,   // how far the yard lowers the horizon (the aurora yard's sky view), easing after its setting
     elves: Vec<Elf>,
     arrivals: Vec<(f32, Option<ElfDesign>)>, // (when, who: a cast member, or a stranger)
     cast: Vec<ElfDesign>,
@@ -424,8 +435,10 @@ pub struct Green {
 impl Green {
     pub fn new(aspect: f32, seed: u64) -> Green {
         Green {
+            shop: std::rc::Rc::new(crate::livery::PaintShop::stock()),
+            marks: std::cell::RefCell::new(None),
             brush_prev: std::collections::HashMap::new(),
-            snow: Snowfall::new(aspect, seed), ground: Ground::stage(seed, BANKS.to_vec()), seed, grove: Grove::new(seed), barrels: Barrels::new(seed), snowballs: Snowballs::new(seed), penguins: Vec::new(), deer: Deers::new(), gifts: Gifts::new(), band: Band::new(), bears: Bears::new(), penguin_queue: Vec::new(), next_gang: 40.0, drills: Drills::new(), guests: Guests::new(), slides: Slides::new(), ghosts: Ghosts::new(), snowfolk: SnowFolk::new(), sign: None, sign_spot: None, elf_visit: (0.0, 0.0), next_penguin: 1, wind: 0.0, sky: Rc::new(RefCell::new(crate::sky::Sky::new(seed, if cfg!(test) { 9824.12 } else { crate::sky::Sky::days_now() }))), sky_lead: true, face: 0.0, floor: None, yard: Yard::Elves,
+            snow: Snowfall::new(aspect, seed), sky_weather: crate::flake::SkyWeather::new(seed), paper: crate::flake::PaperFall::new(seed), ground: Ground::stage(seed, BANKS.to_vec()), seed, grove: Grove::new(seed), barrels: Barrels::new(seed), snowballs: Snowballs::new(seed), penguins: Vec::new(), deer: Deers::new(), gifts: Gifts::new(), band: Band::new(), bears: Bears::new(), penguin_queue: Vec::new(), next_gang: 40.0, drills: Drills::new(), guests: Guests::new(), slides: Slides::new(), ghosts: Ghosts::new(), snowfolk: SnowFolk::new(), sign: None, sign_spot: None, elf_visit: (0.0, 0.0), next_penguin: 1, wind: 0.0, sky: Rc::new(RefCell::new(crate::sky::Sky::new(seed, if cfg!(test) { 9824.12 } else { crate::sky::Sky::days_now() }))), sky_lead: true, face: 0.0, floor: None, yard: Yard::Elves, yard_dip: 0.0,
             elves: Vec::new(), arrivals: Vec::new(), cast: Vec::new(), rng: Rng::new(seed ^ 0x6_12EE), dt: 0.0, next_id: 1, now: 0.0,
             cam: Camera::new(ZOOM_HOME, horizon(0.0)), pan: Pan::new(seed), zoom: 1.0, pan_ratio: 1.0, strings: false, shine: false, friends: false, temp: crate::scene::temp::NORMAL, look_up: true, up: 0.0, up2: 0.0, travel: None,
             variety: 1.0, crowd: 6, skill: 0.25, aspect, seeded: false, chats: 0, baubles: 0, stars: 0, loose: Vec::new(), next_loose: 1, tally: Tally::default(),
@@ -2580,7 +2593,8 @@ impl Green {
             e.p.aims[arm as usize] += r.add * up;
             r.last_aim = e.p.aims[arm as usize];
             e.reach = Some(r);
-            e.p.held = if t > 0.2 && t < 1.0 && matches!(e.plan, Plan::Decorate { .. }) { Some((e.bauble, arm == ARM_L)) } else { None };
+            // (the bauble in hand tinted as the pines' are, so it doesn't change colour as it's hung)
+            e.p.held = if t > 0.2 && t < 1.0 && matches!(e.plan, Plan::Decorate { .. }) { Some((self.shop.ink(PinePart::Baubles, e.bauble), arm == ARM_L)) } else { None };
         } else {
             e.p.held = None;
             e.reach = None;
@@ -2696,7 +2710,11 @@ impl Green {
     // horizon reads Green::horizon_at, so the land, sky band, stars, aurora,
     // flakes and light agree.
     fn tilt(&self) -> f32 { self.up2 }
-    fn horizon_at(&self, now: f32) -> f32 { horizon(now) - LOOK_UP_DIP * self.tilt() - if self.yard == Yard::Aurora { AURORA_YARD_DIP } else { 0.0 } - TRAVEL_DIP * self.aloft() }
+    fn horizon_at(&self, now: f32) -> f32 { horizon(now) - LOOK_UP_DIP * self.tilt() - self.yard_dip - TRAVEL_DIP * self.aloft() }
+    /// Where the yard's dip is headed: the aurora yard's sky view (level or looking up, as PULP's ] says); none elsewhere.
+    fn yard_dip_wanted(&self) -> f32 {
+        match (self.yard, self.look_up) { (Yard::Aurora, true) => AURORA_YARD_DIP, (Yard::Aurora, false) => AURORA_YARD_DIP_LEVEL, _ => 0.0 }
+    }
     fn zoom_back(&self) -> f32 { 1.0 - LOOK_UP_BACK * self.tilt() }
 }
 
@@ -2715,10 +2733,19 @@ impl Scene for Green {
         self.variety = prefs.variety;
         self.crowd = prefs.crowd.clamp(1, 12);
         self.skill = prefs.skill.clamp(0.0, 1.0);
+        self.paper.set_skill(self.skill); // (the paper snowflakes are the elves' cutting too: Dustan, 12-07)
         for e in &mut self.elves { e.p.strings = if self.strings { 1.0 } else { 0.0 }; }
         self.cam = Camera::new(ZOOM_HOME * self.zoom * self.zoom_back(), self.cam.horizon).at_x(self.pan.x);
     }
     fn set_cast(&mut self, cast: &[ElfDesign]) { self.cast = cast.to_vec(); }
+    fn set_shop(&mut self, shop: std::rc::Rc<crate::livery::PaintShop>) { self.shop = shop; }
+    fn design_of(&self, id: u64) -> Option<ElfDesign> { self.elves.iter().find(|e| e.id == id).map(|e| e.design.clone()) }
+
+    fn draw_marked(&self, now: f32, aspect: f32, geo: &mut VertexBuffers<GpuVertex, u32>) -> Vec<crate::scene::Mark> {
+        *self.marks.borrow_mut() = Some(Vec::new());
+        self.draw(now, aspect, geo);
+        self.marks.borrow_mut().take().unwrap_or_default()
+    }
     fn set_sign(&mut self, sign: Option<crate::pulp::plaque::Sign>) {
         if let Some(s) = &sign { if self.sign_spot.is_none_or(|(c, _)| c != s.count) { self.sign_spot = self.sign_spot_for(s.count); } }
         self.sign = sign;
@@ -2726,6 +2753,7 @@ impl Scene for Green {
 
     fn set_yard(&mut self, yard: Yard) {
         self.yard = yard;
+        self.yard_dip = self.yard_dip_wanted(); // (a new yard opens on its own view; only the ] key's swing eases)
         // an animal yard opens empty of elves (the cast are the green's alone; the den's odd visitor is a stranger)
         if yard != Yard::Elves { self.elves.clear(); self.arrivals.clear(); }
     }
@@ -2742,7 +2770,14 @@ impl Scene for Green {
         self.up += ((want - self.up) * follow).clamp(-LOOK_UP_RATE * dt, LOOK_UP_RATE * dt);
         self.up2 += (self.up - self.up2) * follow;
         if cfg!(test) { if let Some(u) = std::env::var("MIRROR_UP").ok().and_then(|v| v.parse::<f32>().ok()) { self.up = u; self.up2 = u; } } // the mirror: hold a tilt
+        self.yard_dip += (self.yard_dip_wanted() - self.yard_dip) * (1.0 - (-dt / YARD_DIP_EASE).exp());
         self.snow.set_dip(LOOK_UP_DIP * self.tilt());
+        // looking up at the stars (Dustan, 12-07): the sky's weather decides how much tiny snow keeps falling and
+        // whether big paper flakes come (they ride last frame's breeze). The aurora yard is for watching the sky
+        // whichever way the camera's set; elsewhere, while the camera looks up or the sky tour is aloft.
+        self.sky_weather.update(now, if self.yard == Yard::Aurora { 1.0 } else { self.tilt().max(self.aloft()) });
+        self.snow.set_want(self.sky_weather.tiny());
+        self.paper.update(now, dt, self.aspect, self.wind, self.sky_weather.paper());
         self.snow.update(now, dt);
         self.floor = crate::sky::Sky::smooth_floor(self.floor, self.ground.skyline(&self.cam, self.aspect), dt); // the aurora hangs from the skyline
         if self.sky_lead {
@@ -2875,6 +2910,20 @@ impl Scene for Green {
             set_face(geo, land, face::LAND, true);
             set_role(geo, land, role::LAND);
             let from = geo.vertices.len();
+            let tri0 = geo.indices.len();
+            // the Space picker's question: whose triangles these are (the actors only; snow, land and fire are nobody's)
+            let who = match &t {
+                Thing::Elf(e) => Some(crate::scene::Who::Elf { id: e.id, seed: e.design.seed, cast: e.cast }),
+                Thing::Pine(p) => Some(crate::scene::Who::Kind { species: Species::Pine, id: p.id }),
+                Thing::Penguin(p) => Some(crate::scene::Who::Kind { species: Species::Penguin, id: p.id }),
+                Thing::Deer(d) => Some(crate::scene::Who::Kind { species: Species::Reindeer, id: d.id }),
+                Thing::Bear(b) => Some(crate::scene::Who::Kind { species: Species::Bear, id: b.id }),
+                Thing::Gift(b) => Some(crate::scene::Who::Kind { species: Species::GiftBox, id: b.id }),
+                Thing::Muskox(_) => Some(crate::scene::Who::Kind { species: Species::Muskox, id: 0 }),
+                Thing::Fox(_) => Some(crate::scene::Who::Kind { species: Species::Fox, id: 0 }),
+                Thing::Den => Some(crate::scene::Who::Kind { species: Species::Den, id: 0 }),
+                _ => None,
+            };
             let tilt = match &t {
                 Thing::Elf(e) => 0.5 * e.p.yaw + 0.3 * own(e.id),
                 Thing::Pine(p) => own(p.id) + 4.0 * p.rock,
@@ -2899,18 +2948,18 @@ impl Scene for Green {
                 Thing::Gift(b) => {
                     // carried: in its carrier's hands
                     let hold = b.held.and_then(|c| self.elves.iter().find(|e| e.id == c)).map(|e| { let h = e.p.height(); [e.p.at.x, self.ground.height(e.p.at.x, e.p.at.y) + 0.38 * h, e.p.at.y - 0.09] });
-                    b.draw(geo, &self.cam, aspect, now, hold);
+                    b.draw(geo, &self.cam, aspect, now, hold, &self.shop);
                 }
-                Thing::Pine(p) => p.draw(geo, &self.cam, aspect, now, self.wind, self.shine, self.temp == crate::scene::temp::POLAR),
-                Thing::Loose(l) => l.draw(geo, &self.cam, aspect, now, self.shine),
+                Thing::Pine(p) => p.draw(geo, &self.cam, aspect, now, self.wind, self.shine, self.temp == crate::scene::temp::POLAR, &self.shop),
+                Thing::Loose(l) => l.draw(geo, &self.cam, aspect, now, self.shine, &self.shop),
                 Thing::Pile(p) => p.draw(geo, &self.cam, aspect),
                 Thing::Ball(b) => b.draw(geo, &self.cam, aspect),
                 Thing::Splat(s) => s.draw(geo, &self.cam, aspect),
                 // the animals are puppets too (user, session 3): strings from their tie-on points, when strings show
                 // (strings first: they rise from its back, behind its head)
-                Thing::Penguin(p) => { if self.strings { self.animal_strings(geo, aspect, &p.string_ties(), p.at, p.lift, p.h, p.fade, p.clock, p.id); set_face(geo, from, face::NEVER, true); } p.draw(geo, &self.cam, aspect); }
-                Thing::Deer(d) => { if self.strings && !d.far { self.animal_strings(geo, aspect, &d.string_ties(), d.at, d.lift, d.h, d.fade, d.clock, d.id); set_face(geo, from, face::NEVER, true); } d.draw(geo, &self.cam, aspect); }
-                Thing::Bear(b) => { if self.strings && !b.far { self.animal_strings(geo, aspect, &b.string_ties(), b.at, b.lift, b.h, b.fade, b.clock, b.id); set_face(geo, from, face::NEVER, true); } b.draw(geo, &self.cam, aspect); }
+                Thing::Penguin(p) => { if self.strings { self.animal_strings(geo, aspect, &p.string_ties(), p.at, p.lift, p.h, p.fade, p.clock, p.id); set_face(geo, from, face::NEVER, true); } p.draw(geo, &self.cam, aspect, &self.shop); }
+                Thing::Deer(d) => { if self.strings && !d.far { self.animal_strings(geo, aspect, &d.string_ties(), d.at, d.lift, d.h, d.fade, d.clock, d.id); set_face(geo, from, face::NEVER, true); } d.draw(geo, &self.cam, aspect, &self.shop); }
+                Thing::Bear(b) => { if self.strings && !b.far { self.animal_strings(geo, aspect, &b.string_ties(), b.at, b.lift, b.h, b.fade, b.clock, b.id); set_face(geo, from, face::NEVER, true); } b.draw(geo, &self.cam, aspect, &self.shop); }
                 Thing::Skirt(s, k) => self.draw_skirt(s, k, geo, aspect),
                 Thing::SnowBear(s) => self.draw_snowbear(s, geo, aspect),
                 Thing::Roller(r) => self.draw_roller(r, geo, aspect),
@@ -2918,8 +2967,8 @@ impl Scene for Green {
                 Thing::Sign => self.draw_sign(geo, aspect),
                 Thing::SnowFolk => self.draw_snowfolk(geo, aspect),
                 Thing::Crater(c) => self.draw_crater(geo, aspect, c),
-                Thing::Muskox(m) => m.draw(geo, &self.cam, aspect),
-                Thing::Fox(f) => f.draw(geo, &self.cam, aspect),
+                Thing::Muskox(m) => m.draw(geo, &self.cam, aspect, &self.shop),
+                Thing::Fox(f) => f.draw(geo, &self.cam, aspect, &self.shop),
                 Thing::Barrel(b) => {
                     b.draw_body(geo, &self.cam, aspect);
                     let from = geo.vertices.len();
@@ -2936,6 +2985,9 @@ impl Scene for Green {
                 _ => role::ACTOR,
             });
             set_face(geo, from, face::tilt(tilt), true);
+            if let (Some(who), Some(marks)) = (who, self.marks.borrow_mut().as_mut()) {
+                if geo.indices.len() > tri0 { marks.push(crate::scene::Mark { who, tris: tri0..geo.indices.len() }); }
+            }
             behind = z;
         }
         let land = geo.vertices.len();
@@ -2959,6 +3011,7 @@ impl Scene for Green {
         let near = geo.vertices.len();
         if self.snowfolk_in_sky() { self.draw_snowfolk(geo, aspect); } // across the sky: with the near snow, as snow
         self.snow.draw_flakes(aspect, geo, NEAR_FLAKES, 1.01);
+        self.paper.draw(geo, aspect); // the big paper flakes, nearest of all (none as far off as a barrel)
         set_role(geo, near, role::SNOW);
     }
 }
@@ -3222,6 +3275,55 @@ mod tests {
             }
         }
         eprintln!("{k} frames; ghosts {}", g.tally.ghosts);
+    }
+
+    // roadmap: the two new sky animals (Dustan, 12-07). A strong night in the
+    // aurora yard, a ghost put up by hand. The fox: its flare pulses at the
+    // tail's end (in the first third of its columns: it walks right, so its
+    // tail trails at the left) as the tail flicks, and its head's end stays
+    // unlit. The herd: five at once, all walking the same way, one of them
+    // the yearling (the narrowest), each a muskox.
+    #[test]
+    fn the_sky_fox_lights_its_tail_and_the_muskoxen_come_as_a_herd() {
+        let strong = |seed| {
+            let mut g = Green::new(16.0 / 9.0, seed);
+            g.set_prefs(&Prefs { look_up: true, ..Default::default() });
+            g.set_yard(Yard::Aurora);
+            let (mut t, dt) = (0.0, 0.1);
+            while t < 3600.0 { t += dt; g.update(t, dt); if t > 200.0 && g.sky.borrow().activity() > 0.8 { break; } }
+            (g, t)
+        };
+        // the fox
+        let (mut g, mut t) = strong(31);
+        g.ghosts.all.clear();
+        let mut rng = Rng::new(5);
+        let mut f = crate::guests::Fox::new(Vec2::new(0.0, 4.0), 1.0, 0.0);
+        (f.speed, f.swish, f.prance) = (1.2, 0.8, 1.0);
+        g.ghosts.all.push(super::green_ghost::Ghost::for_test(super::green_ghost::Body::Fox(f), t, &mut rng));
+        // (side-on, a tail sweeping up and down moves its tip up and down, not across: its light stays at the tail's
+        // end and pulses with each flick; the head's end of it stays unlit)
+        let (mut most, mut least, mut far) = (0.0f32, f32::MAX, 0.0f32);
+        for k in 0..120 {
+            t += 0.1; g.update(t, 0.1);
+            let sky = g.sky.borrow();
+            let fl = &sky.ghosts[0].flare;
+            let tail = fl[..fl.len() / 3].iter().cloned().fold(0.0, f32::max);
+            if k > 20 { most = most.max(tail); least = least.min(tail); }
+            far = far.max(fl[2 * fl.len() / 3..].iter().cloned().fold(0.0, f32::max));
+        }
+        assert!(most > 0.8 && most - least > 0.3, "the tail end pulses: {least:.2}..{most:.2}");
+        assert!(far < 0.05, "the head end unlit: {far:.2}");
+        // the herd
+        let (mut g, t) = strong(31);
+        g.ghosts.all.clear();
+        g.send_herd_for_test(t);
+        assert_eq!(g.ghosts.all.len(), 5, "five");
+        let dirs: std::collections::BTreeSet<i32> = g.ghosts.all.iter().map(|x| x.dir() as i32).collect();
+        assert_eq!(dirs.len(), 1, "all one way");
+        let widths: Vec<f32> = g.ghosts.all.iter().map(|x| x.width()).collect();
+        let least = widths.iter().cloned().fold(f32::MAX, f32::min);
+        assert_eq!(widths.iter().filter(|w| **w == least).count(), 1, "one yearling: {widths:?}");
+        assert!(g.ghosts.all.iter().all(|x| x.is_muskox()), "muskoxen all");
     }
 
     #[test]
@@ -3490,8 +3592,8 @@ mod tests {
                 for b in &g.bears.all { keep(b.body.scarf_gap(), &|| "a bear".to_string()); }
                 for p in &g.penguins { keep(p.body.scarf_gap(), &|| format!("a penguin, {:?}", p.plan)); }
                 for m in &g.guests.musk { keep(m.scarf_gap(), &|| "a muskox".to_string()); }
-                for f in &g.guests.ferry { keep(f.musk.scarf_gap(), &|| "the kind muskox".to_string()); }
-                for f in &g.guests.fox { keep(f.0.scarf_gap(), &|| format!("the fox, {:?}", f.0.doing)); }
+                if let Some(f) = &g.guests.ferry { keep(f.musk.scarf_gap(), &|| "the kind muskox".to_string()); }
+                if let Some(f) = &g.guests.fox { keep(f.0.scarf_gap(), &|| format!("the fox, {:?}", f.0.doing)); }
             }
             assert!(worst.0 < 0.05, "{yard:?}: tails {:.2} heights off the knot ({})", worst.0, worst.1);
         }
@@ -3948,6 +4050,214 @@ mod tests {
         }
     }
 
+    // roadmap: the Space picker's marks agree with the picture. In each yard,
+    // a little way in, every mark's middle triangle's centroid is asked of
+    // the frame: it must come back as that actor or one drawn later (on top
+    // of it there), never one drawn earlier, and every species on stage
+    // must be pickable somewhere. Run with MIRROR_PICK=1 (and --ignored on
+    // mirror_picker) to see each yard with every picked actor washed.
+    fn picked_yard(yard: Yard, secs: f32) -> (VertexBuffers<GpuVertex, u32>, Vec<crate::scene::Mark>, Vec<usize>) {
+        let a = 16.0 / 9.0;
+        let mut g = Green::new(a, 77);
+        g.set_prefs(&Prefs { crowd: 7, ..Default::default() });
+        g.set_yard(yard);
+        let mut t = 0.0;
+        while t < secs { t += 0.05; g.update(t, 0.05); }
+        let mut geo = VertexBuffers::new();
+        let marks = g.draw_marked(t, a, &mut geo);
+        let hits = marks.iter().enumerate().map(|(k, m)| {
+            let n = (m.tris.end - m.tris.start) / 3;
+            let t0 = m.tris.start + 3 * (n / 2);
+            let c = (0..3).fold([0.0f32; 2], |s, j| { let p = geo.vertices[geo.indices[t0 + j] as usize].pos; [s[0] + p[0] / 3.0, s[1] + p[1] / 3.0] });
+            let got = crate::scene::pick(&geo, &marks, Vec2::new(c[0] * a, c[1]), a).expect("its own triangle holds its centroid");
+            let at = marks.iter().position(|x| std::ptr::eq(x, got)).unwrap();
+            assert!(at >= k, "{yard:?}: {:?} picked as {:?}, drawn before it", m.who, got.who);
+            at
+        }).collect();
+        (geo, marks, hits)
+    }
+
+    #[test]
+    fn the_picker_finds_each_actor_where_it_is_on_top() {
+        use crate::scene::Who;
+        let kind = |w: &Who| match w { Who::Elf { .. } => None, Who::Kind { species, .. } => Some(*species) };
+        for yard in [Yard::Elves, Yard::Penguins, Yard::Bears] {
+            let (_, marks, hits) = picked_yard(yard, 120.0);
+            let mut on: Vec<_> = marks.iter().map(|m| kind(&m.who)).collect();
+            let mut picked: Vec<_> = hits.iter().map(|&k| kind(&marks[k].who)).collect();
+            on.sort_by_key(|x| format!("{x:?}"));
+            on.dedup();
+            picked.sort_by_key(|x| format!("{x:?}"));
+            picked.dedup();
+            assert_eq!(picked, on, "{yard:?}: everything on stage can be picked somewhere (None: an elf)");
+            assert!(on.len() >= 2, "{yard:?}: something besides the pines ({on:?})");
+        }
+    }
+
+    // roadmap: paint handed to the stage reaches every actor on it. Each yard
+    // two minutes in is drawn twice, the same moment: in stock paint, then
+    // with every species in its loud livery (livery::numbers). Each actor's
+    // triangles (its picker mark) must change colour: a good share of its
+    // vertices when it's one of the kinds (not most: about half of any actor
+    // is its dark outline, and scarves and hats keep theirs; paint that never
+    // arrived changes none), and next to none when it's an elf. Every species must
+    // turn up somewhere across the yards, so none slips through untested.
+    #[test]
+    fn paint_handed_to_the_stage_reaches_every_kind_on_it() {
+        use crate::livery::{numbers, PaintShop, SPECIES};
+        use crate::scene::Who;
+        let mut loud = PaintShop::stock();
+        for s in SPECIES { loud.put(numbers::loud(s).livery(s).clone()); }
+        let loud = std::rc::Rc::new(loud);
+        let a = 16.0 / 9.0;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut low = std::collections::BTreeMap::new(); // each species' least-changed actor, for the record
+        for yard in [Yard::Elves, Yard::Penguins, Yard::Reindeer, Yard::Bears, Yard::Aurora] {
+            let mut g = Green::new(a, 77);
+            g.set_prefs(&Prefs { crowd: 7, ..Default::default() });
+            g.set_yard(yard);
+            let mut t = 0.0;
+            while t < 120.0 { t += 0.05; g.update(t, 0.05); if (t - 100.0).abs() < 0.03 { g.guests.hurry(); } }
+            let (mut plain, mut dressed) = (VertexBuffers::new(), VertexBuffers::new());
+            let before = g.draw_marked(t, a, &mut plain);
+            g.set_shop(loud.clone());
+            let after = g.draw_marked(t, a, &mut dressed);
+            assert_eq!(before, after, "{yard:?}: the same moment draws the same actors");
+            for m in &before {
+                let verts = |geo: &VertexBuffers<GpuVertex, u32>| -> Vec<[f32; 4]> { m.tris.clone().map(|i| geo.vertices[geo.indices[i] as usize].color).collect() };
+                let (p, d) = (verts(&plain), verts(&dressed));
+                let moved = p.iter().zip(&d).filter(|(x, y)| (0..3).any(|k| (x[k] - y[k]).abs() > 1e-3)).count() as f32 / p.len().max(1) as f32;
+                match m.who {
+                    Who::Kind { species, .. } => {
+                        seen.insert(format!("{species:?}"));
+                        low.entry(format!("{species:?}")).and_modify(|x: &mut f32| *x = x.min(moved)).or_insert(moved);
+                        assert!(moved > 0.15, "{yard:?}: a {species:?} kept its stock paint ({:.0}% of its vertices changed)", 100.0 * moved);
+                    }
+                    // (an elf holding a bauble up to a tree holds the baubles' paint: that one dot may change)
+                    Who::Elf { .. } => assert!(moved < 0.05, "{yard:?}: an elf changed with the animals' paint ({:.0}%)", 100.0 * moved),
+                }
+            }
+        }
+        let want: std::collections::BTreeSet<String> = SPECIES.iter().map(|s| format!("{s:?}")).collect();
+        eprintln!("least repainted, by species: {:?}", low.iter().map(|(k, v)| format!("{k} {:.0}%", 100.0 * v)).collect::<Vec<_>>());
+        assert_eq!(seen, want, "every species is out on some yard to be checked");
+    }
+
+    // roadmap: the aurora yard's two views (Dustan, 12-07). Camera level, its
+    // horizon sits AURORA_YARD_DIP - AURORA_YARD_DIP_LEVEL higher than looking
+    // up (more trees and hills); a press of ] eases between them (a tenth of a
+    // second in, barely moved; ten seconds in, there); and the sky's weather
+    // runs there with the camera level (not the yard's own snow), as it does
+    // in any yard while the sky tour is aloft, and in none level on the ground.
+    #[test]
+    fn the_aurora_yard_shows_more_land_with_the_camera_level() {
+        let a = 16.0 / 9.0;
+        let mut g = Green::new(a, 31);
+        g.set_prefs(&Prefs { look_up: false, ..Default::default() });
+        g.set_yard(Yard::Aurora);
+        let mut t = 0.0;
+        for _ in 0..20 { g.update(t, 0.05); t += 0.05; }
+        // (the yard's own dip: the horizon itself also drifts with time on purpose, against burn-in)
+        assert!((g.yard_dip - AURORA_YARD_DIP_LEVEL).abs() < 1e-4, "level: {:.3}", g.yard_dip);
+        assert_ne!(g.sky_weather.mood, crate::flake::Mood::Snow, "watching the sky, camera level");
+        g.set_prefs(&Prefs { look_up: true, ..Default::default() });
+        g.update(t, 0.1); t += 0.1;
+        let moved = g.yard_dip - AURORA_YARD_DIP_LEVEL;
+        assert!(moved > 0.0 && moved < 0.05, "a press eases: {moved:.3} in a tenth of a second");
+        for _ in 0..200 { g.update(t, 0.05); t += 0.05; }
+        assert!((g.yard_dip - AURORA_YARD_DIP).abs() < 0.01, "looking up: {:.3}", g.yard_dip);
+        let mut elves = Green::new(a, 31);
+        elves.set_prefs(&Prefs { look_up: false, ..Default::default() });
+        elves.update(0.0, 0.05);
+        assert_eq!(elves.sky_weather.mood, crate::flake::Mood::Snow, "the elves' yard, camera level: its own snow");
+        elves.set_travel(Some(0.5)); // the sky tour, mid-passage: all sky
+        elves.update(0.05, 0.05);
+        assert_ne!(elves.sky_weather.mood, crate::flake::Mood::Snow, "the sky tour aloft watches the sky");
+    }
+
+    // roadmap: looking up in paper weather, to out/paper_sky.png: the
+    // aurora yard tipped fully up and held there, the sky's weather held at
+    // paper, for MIRROR_T seconds (default 90: long enough for the tiny snow
+    // to land and park); the scissors given real time to keep up.
+    // cargo test --release mirror_paper_sky -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn mirror_paper_sky() {
+        let (w, h) = (crate::mirror::env_f("MIRROR_W", 1280.0) as usize, crate::mirror::env_f("MIRROR_H", 720.0) as usize);
+        let a = w as f32 / h as f32;
+        let mut g = Green::new(a, crate::mirror::env_f("MIRROR_SEED", 77.0) as u64);
+        let level = std::env::var("MIRROR_LEVEL").is_ok(); // (PULP's ] set to level: the camera never tips up)
+        g.set_prefs(&Prefs { look_up: !level, ..Default::default() });
+        g.set_yard(Yard::Aurora);
+        let (mut t, dt, until) = (0.0, 0.05, crate::mirror::env_f("MIRROR_T", 90.0));
+        while t < until {
+            if !level { (g.up, g.up2) = (1.0, 1.0); }
+            if g.sky_weather.mood != crate::flake::Mood::Snow { g.sky_weather.mood = crate::flake::Mood::Paper; }
+            if g.paper.falling.len() < 2 { std::thread::sleep(std::time::Duration::from_millis(2)); }
+            g.update(t, dt);
+            t += dt;
+        }
+        eprintln!("{} paper flakes up, {} tiny flakes falling", g.paper.falling.len(), g.snow.falling());
+        let mut geo = VertexBuffers::new();
+        g.draw(t, a, &mut geo);
+        std::fs::create_dir_all("out").unwrap();
+        crate::mirror::save_png("out/paper_sky.png", &crate::mirror::raster(&geo, w, h, 2, crate::gpu::CLEAR_RGB), w, h).unwrap();
+    }
+
+    // roadmap: the tuner's paint out in the yard: the penguins' yard two
+    // minutes in, its scene handed a pink gingham tux and deep-rose flippers
+    // (as main hands it the tuner's draft), drawn alone (out/livery_yard.png)
+    // and with the tuner over it (out/livery_yard_tuner.png).
+    // cargo test --release mirror_livery_yard -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn mirror_livery_yard() {
+        use crate::fabric::{Cloth, Spec, Weave};
+        use crate::livery::{Finish, PaintShop, PenguinPart};
+        let (w, h) = (crate::mirror::env_f("MIRROR_W", 960.0) as usize, crate::mirror::env_f("MIRROR_H", 540.0) as usize);
+        let a = 16.0 / 9.0;
+        let mut g = Green::new(a, 77);
+        g.set_prefs(&Prefs { crowd: 7, ..Default::default() });
+        g.set_yard(Yard::Penguins);
+        let mut t = 0.0;
+        while t < 120.0 { t += 0.05; g.update(t, 0.05); }
+        let mut shop = PaintShop::stock();
+        // (MIRROR_FX=frost or another effect's word: the tux wears it too, at MIRROR_FX_SCALE)
+        let over = std::env::var("MIRROR_FX").ok().and_then(|w| crate::livery::Effect::from_word(&w))
+            .map(|e| crate::livery::Overlay { effect: e, scale: crate::mirror::env_f("MIRROR_FX_SCALE", 1.0), strength: 1.0 });
+        shop.set(PenguinPart::Tux, Finish::with(Cloth::from_spec(Spec::new(Weave::Gingham, &[[0.58, 0.29, 0.36], [0.45, 0.12, 0.22]])), over));
+        shop.set(PenguinPart::Flippers, Finish::plain([0.45, 0.12, 0.22]));
+        g.set_shop(std::rc::Rc::new(shop.clone()));
+        let mut geo = VertexBuffers::new();
+        g.draw(t, a, &mut geo);
+        std::fs::create_dir_all("out").unwrap();
+        crate::mirror::save_png("out/livery_yard.png", &crate::mirror::raster(&geo, w, h, 2, crate::gpu::CLEAR_RGB), w, h).unwrap();
+        let mut kb = crate::pulp::keybox::Keybox::new(a);
+        kb.livery_saved = shop;
+        kb.took(crate::scene::Who::Kind { species: Species::Penguin, id: 0 }, None, 1.0);
+        kb.draw(&mut geo, &crate::pulp::Settings::home(), 1.0, crate::pulp::keybox::Live { load: 0.3, cast: Default::default(), unsaved: false }, &[]);
+        crate::mirror::save_png("out/livery_yard_tuner.png", &crate::mirror::raster(&geo, w, h, 2, crate::gpu::CLEAR_RGB), w, h).unwrap();
+        eprintln!("out/livery_yard.png out/livery_yard_tuner.png");
+    }
+
+    #[test]
+    #[ignore]
+    fn mirror_picker() {
+        let (w, h) = (960usize, 540usize);
+        for (name, yard) in [("green", Yard::Elves), ("penguins", Yard::Penguins), ("reindeer", Yard::Reindeer), ("bears", Yard::Bears)] {
+            let (mut geo, marks, mut hits) = picked_yard(yard, 120.0);
+            hits.sort();
+            hits.dedup();
+            for (j, k) in hits.iter().enumerate() {
+                let col = if j % 2 == 0 { [1.0, 0.66, 0.18, 0.45] } else { [0.3, 0.9, 1.0, 0.45] };
+                crate::pulp::picker::wash(&mut geo, &marks[*k], col);
+            }
+            eprintln!("{name}: {} marks, picked {:?}", marks.len(), hits.iter().map(|k| marks[*k].who).collect::<Vec<_>>());
+            std::fs::create_dir_all("out").unwrap();
+            crate::mirror::save_png(&format!("out/picker_{name}.png"), &crate::mirror::raster(&geo, w, h, 1, crate::gpu::CLEAR_RGB), w, h).unwrap();
+        }
+    }
+
     #[test]
     #[ignore]
     fn mirror_bulb() {
@@ -3984,7 +4294,7 @@ mod tests {
         for _ in 0..40 { bear.step(0.05); }
         let cam = crate::camera::Camera::new(1.0, 0.0);
         let mut geo: VertexBuffers<GpuVertex, u32> = VertexBuffers::new();
-        bear.draw(&mut geo, &cam, 1.0);
+        bear.draw(&mut geo, &cam, 1.0, crate::livery::PaintShop::stock_ref());
         crate::mirror::save_png("/home/claude/out/starter_bear_raw.png", &crate::mirror::raster(&geo, w, h, 3, [1.0, 0.0, 1.0]), w, h).unwrap();
     }
 
@@ -4346,7 +4656,7 @@ mod tests {
                 for v in &geo.vertices { for k in 0..2 { lo[k] = lo[k].min(v.pos[k]); hi[k] = hi[k].max(v.pos[k]); } }
                 // the pine's outline, drawn alone, at the elf's lowest and highest screen rows: it must span the elf
                 let mut tree = VertexBuffers::new();
-                p.draw(&mut tree, &g.cam, a, 0.0, 0.0, false, false);
+                p.draw(&mut tree, &g.cam, a, 0.0, 0.0, false, false, crate::livery::PaintShop::stock_ref());
                 let span_at = |y: f32| -> (f32, f32) {
                     let mut xs: Vec<f32> = Vec::new();
                     for t in tree.indices.chunks(3) {

@@ -38,11 +38,55 @@ impl Default for Prefs {
     fn default() -> Self { Prefs { friends: false, share: 1.0, zoom: 1.0, strings: false, pan: 1.0, variety: 1.0, crowd: 8, skill: 0.25, shine: false, temp: temp::NORMAL, look_up: true } }
 }
 
+/// Whom a run of drawn triangles belongs to (the Space picker, session 4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Who {
+    Elf { id: u64, seed: u64, cast: bool },               // the seed finds a cast elf's number key
+    Kind { species: crate::livery::Species, id: u64 },     // one of a species (the tuner edits them all)
+}
+
+/// One actor's triangles in a frame: a run of `geo.indices` (whole triangles).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark { pub who: Who, pub tris: std::ops::Range<usize> }
+
+// roadmap: the topmost actor under a point. Things are drawn back to front,
+// so the marks are walked from the last: the first whose triangles hold the
+// point wins. A triangle holds a point when the point is on the same side
+// of all three edges (either winding; a degenerate sliver holds nothing).
+// `p` is in sim units (x across -aspect..aspect), the vertices in clip space.
+pub fn pick<'a>(geo: &VertexBuffers<GpuVertex, u32>, marks: &'a [Mark], p: crate::sim::Vec2, aspect: f32) -> Option<&'a Mark> {
+    let (px, py) = (p.x / aspect, p.y);
+    let at = |i: u32| geo.vertices.get(i as usize).map(|v| v.pos);
+    let holds = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+        let side = |u: [f32; 2], v: [f32; 2]| (v[0] - u[0]) * (py - u[1]) - (v[1] - u[1]) * (px - u[0]);
+        let (d0, d1, d2) = (side(a, b), side(b, c), side(c, a));
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        area.abs() > 1e-12 && ((d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0) || (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0))
+    };
+    marks.iter().rev().find(|m| {
+        geo.indices.get(m.tris.clone()).unwrap_or(&[]).chunks_exact(3).any(|t| match (at(t[0]), at(t[1]), at(t[2])) {
+            (Some(a), Some(b), Some(c)) => holds(a, b, c),
+            _ => false,
+        })
+    })
+}
+
 pub trait Scene {
+    /// Draw as `draw` does, also saying whose triangles are whose (the Space picker). Scenes with no actors
+    /// mark nothing.
+    fn draw_marked(&self, now: f32, aspect: f32, geo: &mut VertexBuffers<GpuVertex, u32>) -> Vec<Mark> {
+        self.draw(now, aspect, geo);
+        Vec::new()
+    }
+    /// An elf on stage, as designed (the picker adopts a stranger into a free number key). None: no such elf.
+    fn design_of(&self, _id: u64) -> Option<crate::design::ElfDesign> { None }
     fn set_prefs(&mut self, prefs: &Prefs);
     /// The designer elves on stage, in key order (empty: all random). Scenes
     /// without elves ignore it.
     fn set_cast(&mut self, _cast: &[crate::design::ElfDesign]) {}
+    /// How every species' parts are finished (livery.rs), shared by all the screens. Scenes without
+    /// animals ignore it.
+    fn set_shop(&mut self, _shop: std::rc::Rc<crate::livery::PaintShop>) {}
     /// Advance to `now` by `dt` seconds (at most the shell's step).
     fn update(&mut self, now: f32, dt: f32);
     /// Draw as at `now`, for a screen `aspect` wide per unit of height.
@@ -129,7 +173,7 @@ pub fn horizon(now: f32) -> f32 {
 
 /// One flake: across the screen as a share of its half-width (-1..1), up it,
 /// and how near it is (0 far .. 1 near): nearness sets size, speed and brightness.
-struct Flake { x: f32, y: f32, z: f32, phase: f32 }
+struct Flake { x: f32, y: f32, z: f32, phase: f32, parked: bool } // parked: landed and not renewed (the snow thinning)
 
 pub struct Snowfall {
     flakes: Vec<Flake>,
@@ -138,6 +182,7 @@ pub struct Snowfall {
     rng: Rng,
     aspect: f32, // the aspect it was born at (the weather's reach); drawing takes the screen's own
     shown: usize,
+    want: f32,   // the share of `shown` falling (the sky's weather, looking up: 0 a lull, 1 all of it)
     dip: f32,    // how far below horizon(now) the scene has lowered the horizon (looking up at a big aurora: Green)
 }
 
@@ -147,8 +192,17 @@ impl Snowfall {
 
     pub fn new(aspect: f32, seed: u64) -> Snowfall {
         let mut rng = Rng::new(seed ^ SNOW_SALT);
-        let flakes = (0..FLAKES).map(|_| Flake { x: rng.signed(), y: -1.0 + 2.2 * rng.unit(), z: rng.unit(), phase: rng.unit() * TAU }).collect();
-        Snowfall { flakes, weather: Weather::new(Vec2::new(aspect, 1.0), seed), drift: 0.0, rng, aspect, shown: FLAKES, dip: 0.0 }
+        let flakes = (0..FLAKES).map(|_| Flake { x: rng.signed(), y: -1.0 + 2.2 * rng.unit(), z: rng.unit(), phase: rng.unit() * TAU, parked: false }).collect();
+        Snowfall { flakes, weather: Weather::new(Vec2::new(aspect, 1.0), seed), drift: 0.0, rng, aspect, shown: FLAKES, want: 1.0, dip: 0.0 }
+    }
+
+    /// The share of the snow to keep falling (0..1): it thins by not renewing what lands, and thickens by
+    /// sending parked flakes in from above, never by popping flakes in or out mid-air.
+    pub fn set_want(&mut self, w: f32) { self.want = w.clamp(0.0, 1.0); }
+
+    /// How many flakes are in the air (not parked), of those shown.
+    #[cfg(test)]
+    pub fn falling(&self) -> usize { self.flakes.iter().take(self.shown).filter(|f| !f.parked).count()
     }
 }
 
@@ -191,13 +245,21 @@ impl Scene for Snowfall {
     // rides the breeze and any passing gust (sampled where it is), plus a little
     // flutter of its own, all scaled by nearness so near snow crosses the screen
     // faster (parallax). Off a side, it wraps; landed (far flakes on the
-    // horizon, near ones at the foot of the screen), it starts again above the top.
+    // horizon, near ones at the foot of the screen), it starts again above the
+    // top, unless it's beyond the share wanted (the sky's lull, looking up):
+    // then it parks, unseen, until the share wants it back, and it comes in
+    // from above again.
     fn update(&mut self, now: f32, dt: f32) {
         self.weather.update(dt);
         let (a, h) = (self.aspect, horizon(now) - self.dip);
         let weather = &self.weather;
         let rng = &mut self.rng;
-        for f in &mut self.flakes {
+        let active = (self.shown as f32 * self.want).round() as usize;
+        for (k, f) in self.flakes.iter_mut().enumerate() {
+            if f.parked {
+                if k < active { f.parked = false; f.y = 1.05 + 0.15 * rng.unit(); f.x = rng.signed(); }
+                continue;
+            }
             let near = lerp(0.3, 1.0, f.z);
             let push = weather.wind.scale(WIND_CARRY).add(weather.gust_at(Vec2::new(f.x * a, f.y)).scale(GUST_CARRY));
             let sway = FLUTTER * (now * 0.9 + f.phase).sin();
@@ -207,6 +269,7 @@ impl Scene for Snowfall {
             if f.y < lerp(h - 0.25, -1.05, f.z) || f.y > 1.4 { // far flakes settle high on the far land, near ones at the foot
                 f.y = 1.05 + 0.15 * rng.unit();
                 f.x = rng.signed();
+                f.parked = k >= active;
             }
         }
     }
@@ -239,7 +302,7 @@ impl Snowfall {
     }
 
     pub fn draw_flakes(&self, aspect: f32, geo: &mut VertexBuffers<GpuVertex, u32>, lo: f32, hi: f32) {
-        let mut order: Vec<&Flake> = self.flakes.iter().take(self.shown).filter(|f| f.z >= lo && f.z < hi).collect();
+        let mut order: Vec<&Flake> = self.flakes.iter().take(self.shown).filter(|f| !f.parked && f.z >= lo && f.z < hi).collect();
         order.sort_by(|p, q| p.z.total_cmp(&q.z));
         for f in order {
             flake(geo, aspect, Vec2::new(f.x * aspect, f.y), lerp(SIZE.0, SIZE.1, f.z), lerp3(FLAKE_FAR, WHITEST, f.z));
@@ -250,6 +313,29 @@ impl Snowfall {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // roadmap: the snow thins by not renewing: wanting none, flakes land and
+    // park until within three minutes none are in the air (and none are drawn);
+    // wanting a third again, about a third come back in from above.
+    #[test]
+    fn snow_thins_by_landing_and_comes_back_from_above() {
+        let a = 16.0 / 9.0;
+        let mut s = Snowfall::new(a, 5);
+        let (mut t, dt) = (0.0, 0.1);
+        s.set_want(0.0);
+        let mut counts = vec![];
+        while t < 180.0 { s.update(t, dt); t += dt; if (t % 20.0) < dt { counts.push(s.falling()); } }
+        assert_eq!(s.falling(), 0, "thinned to nothing: {counts:?}");
+        assert!(counts.windows(2).all(|w| w[1] <= w[0]), "fewer and fewer, never popping back: {counts:?}");
+        let mut g = VertexBuffers::new();
+        s.draw_flakes(a, &mut g, 0.0, 1.01);
+        assert!(g.vertices.is_empty(), "none drawn");
+        s.set_want(1.0 / 3.0);
+        s.update(t, dt);
+        let back = s.falling();
+        assert!((FLAKES / 3 - 2..=FLAKES / 3 + 2).contains(&back), "{back} back of {FLAKES}");
+        assert!(s.flakes.iter().filter(|f| !f.parked).all(|f| f.y > 0.5), "back in from above");
+    }
 
     #[test]
     fn snow_keeps_falling_inside_the_scene_and_draws_clean() {

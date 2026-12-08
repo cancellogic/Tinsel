@@ -193,7 +193,7 @@ impl Green {
                 let a = d.y.atan2(d.x);
                 let along = |r: f32| Vec2::new(r * a.cos(), r * a.sin());
                 let side = Vec2::new(-a.sin(), a.cos());
-                let mut k = Kit { geo: &mut *geo, c: hand, unit, dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz: crate::ground::haze(e.p.at.y) * 0.9, far: crate::ground::far_snow(), fade: e.p.fade, h: 0.4 * h, over: 0.0, pass: 0 };
+                let mut k = Kit { shop: crate::livery::PaintShop::stock_ref(), geo: &mut *geo, c: hand, unit, dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz: crate::ground::haze(e.p.at.y) * 0.9, far: crate::ground::far_snow(), fade: e.p.fade, h: 0.4 * h, over: 0.0, pass: 0 };
                 let w = 0.022;
                 k.poly(&[along(-0.06).add(side.scale(w)), along(0.16).add(side.scale(w)), along(0.16).sub(side.scale(w)), along(-0.06).sub(side.scale(w))], [0.35, 0.22, 0.1], 1.0);
                 k.oval(along(0.27), 0.11, 0.14, a - std::f32::consts::FRAC_PI_2, if left { [0.5, 0.3, 0.06] } else { [0.48, 0.12, 0.08] }, 1.0);
@@ -209,7 +209,7 @@ impl Green {
                 c
             }
         };
-        let mut k = Kit { geo, c, unit, dir, sx: 1.0, sy: 1.0, aspect, hz: crate::ground::haze(e.p.at.y) * 0.9, far: crate::ground::far_snow(), fade: e.p.fade, h: 0.4 * h, over: 0.0, pass: 0 };
+        let mut k = Kit { shop: crate::livery::PaintShop::stock_ref(), geo, c, unit, dir, sx: 1.0, sy: 1.0, aspect, hz: crate::ground::haze(e.p.at.y) * 0.9, far: crate::ground::far_snow(), fade: e.p.fade, h: 0.4 * h, over: 0.0, pass: 0 };
         draw_horn(&mut k, horn, Vec2::new(0.0, 0.0), 1.0, self.now + e.id as f32);
     }
 
@@ -223,7 +223,7 @@ impl Green {
             let Some(u) = self.cam.project(n.at[0], n.at[1] + 1.0, n.at[2]) else { continue };
             let unit = (u.y - c.y).abs() * 0.12;
             let fade = (NOTE_LIFE - n.age).clamp(0.0, 1.0);
-            let mut k = Kit { geo, c, unit, dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz: crate::ground::haze(n.at[2]) * 0.9, far: crate::ground::far_snow(), fade, h: 0.12, over: 0.0, pass: 0 };
+            let mut k = Kit { shop: crate::livery::PaintShop::stock_ref(), geo, c, unit, dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz: crate::ground::haze(n.at[2]) * 0.9, far: crate::ground::far_snow(), fade, h: 0.12, over: 0.0, pass: 0 };
             let v = |x: f32, y: f32| Vec2::new(x, y);
             if n.heart {
                 for x in [-0.25f32, 0.25] { k.oval(v(x, 0.2), 0.3, 0.3, 0.0, [0.56, 0.12, 0.2], 1.0); }

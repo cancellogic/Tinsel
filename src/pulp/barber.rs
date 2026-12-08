@@ -24,14 +24,12 @@ use crate::draw::{GpuVertex, VertexBuffers};
 use crate::genome::{EG, ELF_GENES};
 use crate::hair::{BACKS, FRONTS};
 use crate::sim::Vec2;
-use std::f32::consts::TAU;
 
 const C_CHIP: [f32; 4] = [0.04, 0.05, 0.09, 0.92];
 const C_CHIP_RIM: [f32; 4] = [0.30, 0.34, 0.44, 0.95];
 const C_LIT: [f32; 4] = [1.00, 0.66, 0.18, 1.0];
 const C_ICON: [f32; 4] = [0.80, 0.78, 0.72, 0.9];
 const CAP: f32 = 0.61;
-const TINT_SHOW_C: f32 = 0.10; // the tint disc's rim: how colourful its painted hues are (a pale wheel, white in the middle)
 
 /// A glass on some version of the elf: (buffer, elf, centre, radius, seen from behind).
 pub type Glass<'a> = &'a dyn Fn(&mut VertexBuffers<GpuVertex, u32>, &ElfDesign, Vec2, f32, bool);
@@ -138,9 +136,7 @@ impl Barber {
         let mut e = d.clone();
         match knob {
             Knob::Tint => {
-                let v = p.sub(l.tint.0);
-                let s = (v.len() / l.tint.1).min(1.0);
-                e.skin_tint = (s >= 0.1).then(|| (v.y.atan2(v.x).rem_euclid(TAU), s));
+                e.skin_tint = super::oklch::tint_at(l.tint.0, l.tint.1, p);
             }
             Knob::HairTack => e.hair.color = capped(l.wheel.colour_at(p, Lch::of(d.hair.color).l).rgb()),
             Knob::HairLane => { let c = Lch::of(d.hair.color); e.hair.color = capped(Lch { l: l.lane.l_at(p.y), ..c }.into_gamut().rgb()) }
@@ -170,27 +166,8 @@ impl Barber {
             rounded(geo, a, r.c, r.h.scale(0.86), r.h.x * 0.25, C_CHIP);
             palette::disk(geo, a, r.c, 0.66 * r.h.x, [c[0], c[1], c[2], 1.0]);
         }
-        // the tint disc: rings out from white
-        let (tc, tr) = l.tint;
-        let rings = 5;
-        let hues = 36;
-        let at = |k: usize, ring: usize| {
-            let (h, s) = (TAU * k as f32 / hues as f32, ring as f32 / rings as f32);
-            let col = Lch { l: 0.93 - 0.08 * s, c: TINT_SHOW_C * s, h }.into_gamut().rgb();
-            (tc.add(Vec2::new(h.cos(), h.sin()).scale(tr * s)), [col[0], col[1], col[2], 1.0])
-        };
-        palette::disk(geo, a, tc, tr * 1.08, [0.04, 0.05, 0.03, 0.95]);
-        for k in 0..hues {
-            for ring in 0..rings {
-                let (p00, c00) = at(k, ring); let (p10, c10) = at(k + 1, ring);
-                let (p01, c01) = at(k, ring + 1); let (p11, c11) = at(k + 1, ring + 1);
-                let i = geo.vertices.len() as u32;
-                for (p, c) in [(p00, c00), (p10, c10), (p11, c11), (p01, c01)] { geo.vertices.push(GpuVertex::flat([p.x / a, p.y], c)); }
-                geo.indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
-            }
-        }
-        let tip = d.skin_tint.map_or(tc, |(h, s)| tc.add(Vec2::new(h.cos(), h.sin()).scale(tr * s)));
-        palette::tack(geo, a, tip, 0.010, self.held == Some(Knob::Tint));
+        // the tint disc: rings out from white (shared with the tuner's baubles)
+        palette::tint_disc(geo, a, l.tint.0, l.tint.1, d.skin_tint, self.held == Some(Knob::Tint));
         // the style glasses
         for (k, (c, r)) in l.fronts.iter().enumerate() {
             let mut e = d.clone();

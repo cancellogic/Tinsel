@@ -1149,6 +1149,40 @@ pub(crate) fn fan_uv(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, ring:
     for k in 0..m { geo.indices.extend_from_slice(&[base, base + 1 + k, base + 1 + (k + 1) % m]); }
 }
 
+// roadmap: an effect's sheet over a part (livery::Effect): the part's ring
+// again, its ground and ink the effect's (hazed by the caller), its uv the
+// part's own frame in effect cells: `body` is each point in world units
+// about the part's body, so the effect rides with the actor and its cells
+// keep one size on screen whatever the part's size; the scale slider sets
+// the cell (draw::FX_CELL x scale). Its strength is the pattern's width
+// byte (for the effects to come). An effect not drawn yet draws nothing.
+pub(crate) fn fan_fx(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, ring: &[Vec2], body: &[Vec2], over: crate::livery::Overlay, ground: [f32; 4], ink: [f32; 4]) {
+    let Some(id) = over.effect.pattern() else { return };
+    if ring.len() < 3 { return; }
+    let code = crate::draw::pattern::code(id, over.strength, 0);
+    let cell = crate::draw::FX_CELL * over.scale;
+    let uvs: Vec<[f32; 2]> = body.iter().map(|q| [q.x / cell, q.y / cell]).collect();
+    let n = ring.len() as f32;
+    let c = ring.iter().fold(Vec2::new(0.0, 0.0), |s, p| s.add(*p)).scale(1.0 / n);
+    let cu = uvs.iter().fold([0.0f32; 2], |s, u| [s[0] + u[0] / n, s[1] + u[1] / n]);
+    let base = geo.vertices.len() as u32;
+    geo.vertices.push(GpuVertex::patterned([c.x / aspect, c.y], ground, ink, cu, code));
+    for (p, u) in ring.iter().zip(&uvs) { geo.vertices.push(GpuVertex::patterned([p.x / aspect, p.y], ground, ink, *u, code)); }
+    let m = ring.len() as u32;
+    for k in 0..m { geo.indices.extend_from_slice(&[base, base + 1 + k, base + 1 + (k + 1) % m]); }
+}
+
+/// A finish's effect sheet, if it has one, for a painter outside Kit (the pine's, the gift box's): its inks
+/// shaded as the painter shades its own (`shade`: rgb and a shade step to hazed rgba), `body` in world units.
+/// `own`: the colour it lies on where that isn't the finish's (a bauble's own glass).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_fx(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, ring: &[Vec2], body: &[Vec2], f: Option<&crate::livery::Finish>, own: Option<[f32; 3]>, k: f32, shade: impl Fn([f32; 3], f32) -> [f32; 4]) {
+    let Some((o, base)) = f.and_then(|f| f.over.map(|o| (o, own.unwrap_or(f.cloth.base)))) else { return };
+    let (g, i) = o.effect.inks(base);
+    let (gc, ic) = (shade([g[0], g[1], g[2]], k), shade([i[0], i[1], i[2]], k));
+    fan_fx(geo, aspect, ring, body, o, [gc[0], gc[1], gc[2], g[3] * gc[3]], [ic[0], ic[1], ic[2], i[3] * ic[3]]);
+}
+
 /// A patterned pass over a band (see `band`).
 pub(crate) fn band_uv(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, ring: &[Vec2], uvs: &[[f32; 2]], ink: [f32; 4], code: u32) {
     let n = ring.len() / 2;

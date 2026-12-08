@@ -19,6 +19,7 @@ mod design;  // one elf as a record: the cast file format
 mod emblem;  // the jersey: one emblem on the front of an elf's coat, one on the back
 mod draw;    // the vertex, ribbons, colour ramps, the lyon guard
 mod fabric;  // weaves, tartans and trims
+mod flake;   // cut-paper snowflakes: folded, snipped and opened out, each its own
 mod face;    // painted, animated faces
 mod feeling; // pleasure, arousal, dominance; temperament; appraisal
 mod gait;    // how an elf walks, and routes (the runway)
@@ -39,6 +40,7 @@ mod pulp;    // the preferences and the wordless keyboard
 mod puppet;  // one pantin on stage: kinematics, flop, drawing
 mod runway;  // Red, the test elf, on the test runway
 mod sky;     // the night: the zodiac on the horizon, the moon, the aurora, clouds, and the light they cast
+mod livery;  // how the yards' animals and things are finished, part by part (the paint shop)
 mod light;   // that light on the land: moon blue, the aurora's wash (and the barrels' warm white)
 mod zodiac_stars; // the 192 stars (Yale Bright Star Catalogue)
 mod northern_stars; // the brighter ones beyond the zodiac (the aurora yard looks up to them)
@@ -76,7 +78,6 @@ const DOUBLE_TAP: f32 = 2.0; // seconds: ; twice within this shows the plaque's 
 const WINDOW_TITLE: &str = "Tinsel Idle Screen";
 const INPUT_GRACE: f32 = 1.0;     // seconds to ignore input after a fullscreen launch
 const PULP_SETTLE: f32 = 0.6;     // ...and after PULP closes over a screen idle (the closing tap, a twitch of the mouse)
-const TAP: f32 = 0.3;             // a Space shorter than this is a tap (a screen idle's PULP: close); longer, a peek
 /// A screen idle (/s off Windows): Space opens PULP over it rather than waking it (user, session 3)
 const SPACE_OPENS_PULP: bool = !cfg!(windows);
 const PREVIEW_FPS: u32 = 20;      // the preview box is tiny: a gentle rate is plenty
@@ -216,13 +217,15 @@ struct App {
     now: f32,                   // the scene's own clock (see step_scene)
     anchor: Option<(f64, f64)>, // first cursor report arms this; a later move wakes
     settle_until: f32,          // /s: input ignored till then (seconds since start): after PULP closes over a screen idle
-    space_down: Option<f32>,    // a screen idle's PULP: when Space went down (a tap closes it, a hold peeks)
+    hover: Option<scene::Who>,  // the Space picker: the actor under the pointer, as of the last frame drawn
+    shown_shop: Option<u64>,    // the tuner's draft the scenes were last handed (its generation): None, the saved paint
     seeds: Option<pulp::seeds::Seeds>, // the saved preferences: what Esc returns to
     live: pulp::Settings,       // the preferences in force right now (PULP edits these)
     keybox: Option<Keybox>,     // Some while PULP is open
     cast: cast::Cast,           // the designer elves on the number keys
+    shop: std::rc::Rc<livery::PaintShop>, // how every species' parts are finished: livery files beside the cast
     cursor: (f64, f64),         // last pointer position (physical pixels), for clicks
-    held: Option<Cap>,          // a cap the mouse is holding down (the space bar's peek)
+    held: Option<Cap>,          // a cap the mouse is holding down
     plaque: pulp::plaque::Plaque,
     plaque_path: Option<std::path::PathBuf>,
     sign_tapped: Option<Instant>, // ; last pressed (twice within DOUBLE_TAP: show the picture's folder)
@@ -253,11 +256,13 @@ impl App {
             now: 0.0,
             anchor: None,
             settle_until: 0.0,
-            space_down: None,
+            hover: None,
+            shown_shop: None,
             seeds: None,
             live: pulp::Settings::home(),
             keybox: None,
             cast: cast::Cast::empty(),
+            shop: std::rc::Rc::new(livery::PaintShop::stock()),
             cursor: (0.0, 0.0),
             held: None,
             plaque: pulp::plaque::Plaque::new(seed_from_clock()),
@@ -357,6 +362,17 @@ impl App {
         let on = self.cast.on_stage();
         if let Some(s) = self.scene.as_mut() { s.set_cast(&on); }
         for sc in &mut self.extra { sc.scene.set_cast(&on); }
+        // (the paint the world wears: the tuner's wet paint while it's open, else the saved. Once this handed
+        // out the saved paint alone, and a click mid-tune put the old coat back on the world: session 4)
+        self.push_shop(self.worn_shop());
+    }
+
+    /// What the world wears: the tuner's draft while there is one, else the saved paint.
+    fn worn_shop(&self) -> std::rc::Rc<livery::PaintShop> {
+        match self.keybox.as_ref().and_then(|k| k.livery_draft.as_ref()) {
+            Some(d) => std::rc::Rc::new(d.clone()),
+            None => self.shop.clone(),
+        }
     }
 
     fn variety(&self) -> f32 { self.live.prefs(1).variety }
@@ -377,12 +393,23 @@ impl App {
         // Enter's pencil has finished writing on the floppy: now save and close
         let ui_now = self.start.elapsed().as_secs_f32();
         if let Some(Action::Close { save }) = self.keybox.as_mut().and_then(|k| k.ripe(ui_now)) { self.close_pulp(el, save); }
+        // the tuner's floppy (or Enter on it): write that species' file; it's the saved paint from now on
+        if let Some(s) = self.keybox.as_mut().and_then(|k| k.take_livery_save()) { self.write_livery(&[s]); }
+        // while the tuner has paint on, the scenes wear it (the pink tux out on the snow, not only in the glass)
+        let draft_gen = self.keybox.as_ref().and_then(|k| k.livery_draft.as_ref()).map(|d| d.gen);
+        if draft_gen != self.shown_shop {
+            self.shown_shop = draft_gen;
+            self.push_shop(self.worn_shop());
+        }
         if self.gpu.as_ref().is_some_and(|g| g.is_lost()) {
             el.exit(); // the device is gone (driver reset, GPU removed): leave quietly
             return;
         }
         let real_dt = self.last.elapsed().as_secs_f32();
         self.last = Instant::now();
+        // the Space picker holds the scene still (and the tour with it), so a waddling penguin can be clicked
+        let picking = self.keybox.as_ref().is_some_and(|k| k.picking);
+        let real_dt = if picking { 0.0 } else { real_dt };
         if self.gpu.as_ref().is_some_and(|g| g.resting()) {
             return; // its display is asleep: nothing to draw, and nothing to wait on
         }
@@ -401,10 +428,34 @@ impl App {
             // the sign: planted in the world like a tree, by the scene, which draws it in depth with all else
             self.plaque.tick(self.plaque_path.as_deref(), self.live.plaque(), wall);
             scene.set_sign(self.plaque.sign(self.live.plaque(), wall, self.live.plaque_size()));
-            scene.draw(now, aspect, &mut geo);
+            if picking {
+                // roadmap: the frame says whose triangles are whose as it's drawn; the pointer is asked of this very
+                // frame (the topmost actor under it), and that actor is washed in the lit yellow. A choice just made
+                // flashes pale on whatever of that species (or that elf) is on screen.
+                let marks = scene.draw_marked(now, aspect, &mut geo);
+                let p = self.cursor.0.is_finite().then(|| {
+                    let (w, h) = (g.config.width.max(1) as f64, g.config.height.max(1) as f64);
+                    Vec2::new(((self.cursor.0 / w) * 2.0 - 1.0) as f32 * aspect, (1.0 - (self.cursor.1 / h) * 2.0) as f32)
+                });
+                let hit = p.and_then(|p| scene::pick(&geo, &marks, p, aspect)).cloned();
+                self.hover = hit.as_ref().map(|m| m.who);
+                if let Some(m) = &hit { pulp::picker::wash(&mut geo, m, pulp::picker::hover_col(wall)); }
+                if let Some((who, t)) = self.keybox.as_ref().and_then(|k| k.chosen) {
+                    if let Some(col) = pulp::picker::took_col(wall - t) {
+                        let same = |m: &&scene::Mark| match (m.who, who) {
+                            (scene::Who::Kind { species: a, .. }, scene::Who::Kind { species: b, .. }) => a == b,
+                            (x, y) => x == y,
+                        };
+                        for m in marks.iter().filter(same) { pulp::picker::wash(&mut geo, m, col); }
+                    }
+                }
+            } else {
+                self.hover = None;
+                scene.draw(now, aspect, &mut geo);
+            }
             if let Some(kb) = &self.keybox {
                 // unsaved: a setting moved since the naughty list was written, or an elf has wet paint
-                let unsaved = self.seeds.as_ref().is_some_and(|sd| sd.settings != self.live) || kb.wet(); // (as unsaved())
+                let unsaved = self.seeds.as_ref().is_some_and(|sd| sd.settings != self.live) || kb.wet();
                 kb.draw(&mut geo, &self.live, wall, Live { load: self.load, cast: self.cast.looks(), unsaved }, &self.cast.slots);
             }
             work = Some(work_start.elapsed().as_secs_f32()); // before the GPU wait in render()
@@ -491,7 +542,9 @@ impl App {
     fn open_pulp(&mut self) {
         let mut kb = Keybox::new(self.aspect());
         kb.book = swatch::load(self.cast.book_path().as_deref()); // the designer's swatch book outlives PULP
+        kb.livery_saved = (*self.shop).clone(); // the tuner starts from every species' finish as written
         self.keybox = Some(kb);
+        self.shown_shop = None;
         // the cast files may have been edited since: read them again
         let v = self.variety();
         self.cast.reload(v);
@@ -507,9 +560,11 @@ impl App {
     // files, the settings to the naughty list; not saving: the live settings
     // thrown back to the saved ones. /c ends the program with PULP.
     fn close_pulp(&mut self, el: &ActiveEventLoop, save: bool) {
-        // Enter keeps the designer's wet paint too: each unsaved elf written to its file
+        // Enter keeps the designer's wet paint too: each unsaved elf written to its file, and each species' tuner paint
         if save {
             for (i, d) in self.keybox.as_mut().map(|k| k.take_all_drafts()).unwrap_or_default() { self.cast.put(i as usize, d); }
+            let dirty: Vec<livery::Species> = livery::SPECIES.into_iter().filter(|s| self.keybox.as_ref().is_some_and(|k| k.livery_dirty(*s))).collect();
+            self.write_livery(&dirty);
         }
         if let Some(seeds) = self.seeds.as_mut() {
             if save {
@@ -525,12 +580,15 @@ impl App {
         }
         self.keybox = None;
         self.held = None;
+        self.hover = None;
+        // the scenes back in the saved paint (Esc threw any unsaved tuner paint away; Enter has just written it)
+        self.shown_shop = None;
+        self.push_shop(self.shop.clone());
         if let Mode::Config = self.mode { el.exit(); }
         // over a screen idle: back to watching (cursor hidden, the mouse's spot forgotten, a moment's settle)
         if let Mode::Haunt | Mode::Idyl = self.mode {
             if let Some(w) = &self.window { w.set_cursor_visible(false); }
             self.anchor = None;
-            self.space_down = None;
             self.settle_until = self.start.elapsed().as_secs_f32() + PULP_SETTLE;
         }
     }
@@ -562,13 +620,7 @@ impl App {
             Action::SaveElf(i) => {
                 if let Some(d) = kb.take_draft(i) { self.cast.put(i as usize, d); }
             }
-            Action::Edit(i) => {
-                if self.cast.slots.get(i as usize).is_some_and(|d| d.is_none()) {
-                    let v = self.variety();
-                    self.cast.press(i as usize, seed_from_clock() ^ (i as u64).wrapping_mul(0x9E37_79B9), v);
-                    self.cast.press(i as usize, 0, v); // and straight onto the bench
-                }
-            }
+            Action::Edit(i) => self.act_edit(i),
             Action::Stay => {}
         }
         // ' just leaned the screen saver sacred, or back: every screen takes its new yard at once (the main screen
@@ -610,36 +662,14 @@ impl App {
             return;
         }
         let Some(cap) = cap_for_key(code) else { return };
-        // roadmap: PULP over a screen idle (user, session 3: "space bar could
-        // bring up pulp (and close that menu again)"). Space held still peeks;
-        // a tap (down and up within TAP) closes, unless something's unsaved:
-        // then the blinking floppy asks for Enter (keep) or Esc (throw away),
-        // so a stray tap neither saves nor loses an elf. The tap that opened
-        // PULP went down before it was open, so its release isn't one.
-        let idle_pulp = matches!(self.mode, Mode::Haunt | Mode::Idyl) && SPACE_OPENS_PULP;
-        if idle_pulp && cap == Cap::Space {
-            let now = self.start.elapsed().as_secs_f32();
-            if pressed && !repeat { self.space_down = Some(now); }
-            if !pressed {
-                let tap = self.space_down.take().is_some_and(|t0| now - t0 < TAP);
-                if tap && !self.unsaved() {
-                    if let Some(kb) = self.keybox.as_mut() { kb.release(cap); }
-                    self.close_pulp(el, false);
-                    return;
-                }
-            }
-        }
+        // (session 3's tap-to-close over a screen idle went with the hold-to-peek: Space is the picker's
+        // now, in every mode; Esc closes PULP, with the floppy's guard on anything unsaved)
         if pressed {
             if repeat && !matches!(cap, Cap::Col { .. }) { return; }
             self.press_cap(el, cap);
         } else if let Some(kb) = self.keybox.as_mut() {
             kb.release(cap);
         }
-    }
-
-    /// A setting moved since the naughty list was written, or an elf has wet paint (the floppy blinks).
-    fn unsaved(&self) -> bool {
-        self.keybox.as_ref().is_some_and(|kb| self.seeds.as_ref().is_some_and(|sd| sd.settings != self.live) || kb.wet())
     }
 
     // roadmap: the safety net. While on, and while the run is young, average each
@@ -676,6 +706,36 @@ impl App {
         let (w, h) = (g.config.width.max(1) as f64, g.config.height.max(1) as f64);
         let a = g.aspect();
         Some(Vec2::new(((self.cursor.0 / w) * 2.0 - 1.0) as f32 * a, (1.0 - (self.cursor.1 / h) * 2.0) as f32))
+    }
+
+    /// Every screen's scene wears this paint.
+    fn push_shop(&mut self, shop: std::rc::Rc<livery::PaintShop>) {
+        if let Some(s) = self.scene.as_mut() { s.set_shop(shop.clone()); }
+        for sc in &mut self.extra { sc.scene.set_shop(shop.clone()); }
+    }
+
+    // roadmap: write species' livery files from the tuner's draft (beside the
+    // cast; a species back at stock loses its file), then the draft is the
+    // saved paint: the keybox's and the app's. Nowhere to write (no cast
+    // folder): the paint is kept for this run only.
+    fn write_livery(&mut self, species: &[livery::Species]) {
+        let Some(kb) = self.keybox.as_mut() else { return };
+        for s in species { kb.livery_written(*s); }
+        if let Some(dir) = cast::default_dir() {
+            for s in species { let _ = kb.livery_saved.save(&dir, *s); }
+        }
+        self.shop = std::rc::Rc::new(kb.livery_saved.clone());
+        self.push_shop(self.worn_shop()); // every screen, every yard, at once: not at the next key pressed
+    }
+
+    /// The designer now shows this slot's elf: an empty slot gets a fresh one rolled in
+    /// (benched, so it doesn't walk on half-designed).
+    fn act_edit(&mut self, i: u8) {
+        if self.cast.slots.get(i as usize).is_some_and(|d| d.is_none()) {
+            let v = self.variety();
+            self.cast.press(i as usize, seed_from_clock() ^ (i as u64).wrapping_mul(0x9E37_79B9), v);
+            self.cast.press(i as usize, 0, v); // and straight onto the bench
+        }
     }
 
     fn cap_under_cursor(&self) -> Option<Cap> {
@@ -812,6 +872,7 @@ impl ApplicationHandler for App {
         if let Mode::Preview(_) = self.mode {
             // the preview box shows your Tinsel too: your cast and settings (start-up audit, session 3: it ran on defaults)
             self.cast = cast::Cast::load(cast::default_dir(), self.variety());
+            self.shop = std::rc::Rc::new(cast::default_dir().map_or_else(livery::PaintShop::stock, |d| livery::PaintShop::load(&d)));
             self.push_prefs();
             self.window = Some(window);
             self.gpu = Some(gpu);
@@ -836,6 +897,7 @@ impl ApplicationHandler for App {
             self.tattle = Some(t);
         }
         self.cast = cast::Cast::load(cast::default_dir(), self.variety());
+        self.shop = std::rc::Rc::new(cast::default_dir().map_or_else(livery::PaintShop::stock, |d| livery::PaintShop::load(&d)));
         self.focus.insert(window.id(), true);
         // /s: cover every other monitor too. A screen whose window or GPU can't be had is left as it is.
         // roadmap (yards, YARDS_PLAN.md): each other monitor is a neighbouring yard, rolled at the start from those
@@ -998,7 +1060,7 @@ impl ApplicationHandler for App {
             // /s: losing focus wakes the saver like any input; during the grace it is only
             // remembered, and the next frame after the grace quits if none of our screens has it
             WindowEvent::Focused(f) if haunt => { self.focus.insert(id, f); self.focus_seen |= f; }
-            // losing focus mid-hold can swallow the release: end any peek
+            // losing focus mid-hold can swallow the release: let go of whatever the mouse held
             WindowEvent::Focused(false) if ui => {
                 self.held = None;
                 if let Some(kb) = self.keybox.as_mut() { kb.release(Cap::Space); }
@@ -1012,8 +1074,28 @@ impl ApplicationHandler for App {
             WindowEvent::Touch(t) if ui => self.cursor = (t.location.x, t.location.y),
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } if ui => match state {
                 ElementState::Pressed => {
-                    // on the designer, a press on the dolly takes hold of a piece of it, not a key
                     let now = self.start.elapsed().as_secs_f32();
+                    // the Space picker: a click on the bar is the bar; anywhere else takes whoever's under the pointer
+                    // (a cast elf falls into the designer, found by its seed; an animal or thing waits for the tuner)
+                    if self.keybox.as_ref().is_some_and(|k| k.picking) && self.cap_under_cursor() != Some(Cap::Space) {
+                        if let (Some(who), Some(kb)) = (self.hover, self.keybox.as_mut()) {
+                            // a cast elf: its number key, found by seed. A stranger (session 4): adopted into the first
+                            // free number key and opened there (written at once, as a number key's roll is); with all ten
+                            // taken, nothing yet (a pile of its clothes to take fabric from is the idea: SESSION_4_HANDOFF)
+                            let slot = match who {
+                                scene::Who::Elf { seed, cast: true, .. } => self.cast.slots.iter().position(|d| d.as_ref().is_some_and(|d| d.seed == seed)).map(|k| k as u8),
+                                scene::Who::Elf { id, cast: false, .. } => match (self.cast.slots.iter().position(|d| d.is_none()), self.scene.as_ref().and_then(|s| s.design_of(id))) {
+                                    (Some(k), Some(d)) => { self.cast.put(k, d); Some(k as u8) }
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Action::Edit(i) = kb.took(who, slot, now) { self.act_edit(i); }
+                        }
+                        self.push_prefs(); // an adopted stranger is a regular now: every scene hears the cast
+                        return;
+                    }
+                    // on the designer, a press on the dolly takes hold of a piece of it, not a key
                     let took = match (self.cursor_sim(), self.keybox.as_mut()) { (Some(p), Some(kb)) => kb.grab(p, now, &self.cast.slots), _ => false };
                     if took { return; }
                     if let Some(cap) = self.cap_under_cursor() {
@@ -1218,12 +1300,36 @@ mod shell_tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore]
+    // roadmap: play X11_KEYS into the X server, as a person would. A bare Xvfb
+    // has no window manager to give our window focus, so keys would go nowhere:
+    // "m:x,y" moves the pointer there (pixels) and focuses the top window under
+    // it (PointerRoot alone wasn't enough for winit), "c" clicks the left
+    // button, and "code:secs" presses a key (X keycode) and holds it that long.
     fn x11_press() {
         use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
         use x11rb::protocol::xtest::ConnectionExt as _;
         let (conn, n) = x11rb::rust_connection::RustConnection::connect(None).expect("an X server (DISPLAY)");
         let root = conn.setup().roots[n].root;
+        conn.set_input_focus(InputFocus::POINTER_ROOT, 1u32, x11rb::CURRENT_TIME).unwrap(); // (1: PointerRoot)
+        conn.flush().unwrap();
         for k in std::env::var("X11_KEYS").unwrap_or_default().split_whitespace() {
+            if let Some(xy) = k.strip_prefix("m:") {
+                let (x, y) = xy.split_once(',').unwrap();
+                conn.xtest_fake_input(6, 0, 0, root, x.parse().unwrap(), y.parse().unwrap(), 0).unwrap(); conn.flush().unwrap();
+                // and hand the keyboard to the top window there, as a window manager would on a click
+                let under = conn.query_pointer(root).unwrap().reply().unwrap().child;
+                if under != x11rb::NONE { conn.set_input_focus(InputFocus::PARENT, under, x11rb::CURRENT_TIME).unwrap(); conn.flush().unwrap(); }
+                std::thread::sleep(std::time::Duration::from_secs_f32(0.4));
+                continue;
+            }
+            if k == "c" {
+                conn.xtest_fake_input(4, 1, 0, root, 0, 0, 0).unwrap(); conn.flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_secs_f32(0.1));
+                conn.xtest_fake_input(5, 1, 0, root, 0, 0, 0).unwrap(); conn.flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                continue;
+            }
             let (code, hold) = k.split_once(':').unwrap_or((k, "0.1"));
             let (code, hold): (u8, f32) = (code.parse().unwrap(), hold.parse().unwrap());
             conn.xtest_fake_input(2, code, 0, root, 0, 0, 0).unwrap(); conn.flush().unwrap();

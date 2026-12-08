@@ -112,6 +112,7 @@ pub struct GhostShape {
     pub seed: f32,     // its own ray pattern
     pub lo: Vec<f32>,  // per column across: its underside, in widths above its lowest point
     pub hi: Vec<f32>,  // ...and its top
+    pub flare: Vec<f32>, // per column, 0..1: brighter, its rays reaching higher (the sky fox's tail lighting the curtain); empty for none
 }
 
 /// Degrees of azimuth across the screen (tests may try others: SKY_SPAN).
@@ -581,9 +582,10 @@ impl Sky {
             let (lo, hi) = (mid.y + g.lo[j] * wide, mid.y + g.hi[j].max(g.lo[j]) * wide);
             let ray = 0.35 + 0.65 * ((f * 41.0 + t * 1.1 + g.seed).sin() * (f * 13.0 - t * 0.5).cos()).powi(2);
             let edge = crate::draw::smoothstep(0.0, 0.04, f) * crate::draw::smoothstep(0.0, 0.04, 1.0 - f); // a short taper: the head's line is what says what it is
-            let a = (0.52 * g.glow * edge * (0.7 + 0.3 * ray)).min(0.9); // a little under a curtain's own: one of them, not over them
-            let reach = (0.35 + 0.35 * ray) * wide;
-            let above = 1.0 - g.body;
+            let fl = g.flare.get(j).copied().unwrap_or(0.0);
+            let a = (0.52 * g.glow * edge * (0.7 + 0.3 * ray) * (1.0 + 0.9 * fl)).min(0.9); // a little under a curtain's own: one of them, not over them
+            let reach = (0.35 + 0.35 * ray) * wide * (1.0 + 1.4 * fl);
+            let above = (1.0 - g.body) + g.body * fl; // (a flare lights the rays above the body too)
             let along = (x / Sky::kx(aspect)) * crate::draw::RAY_ALONG + t * RAY_DRIFT + g.seed * 31.0;
             let rows = [
                 (lo, rgb, a),

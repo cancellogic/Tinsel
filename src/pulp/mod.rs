@@ -7,6 +7,7 @@
 // the sign); the elves' knobs come with the elves.
 
 pub mod barber;
+pub mod bolt;
 pub mod designer;
 #[cfg(test)]
 mod fuzz;
@@ -17,10 +18,13 @@ pub mod loom;
 pub mod oklch;
 #[allow(dead_code)]
 pub mod palette;
+pub mod picker;
 pub mod plaque;
 pub mod seeds;
+pub mod sitter;
 pub mod tailor;
 pub mod temper;
+pub mod tuner;
 
 use crate::scene::Prefs;
 

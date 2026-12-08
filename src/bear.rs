@@ -16,20 +16,20 @@
 use crate::camera::Camera;
 use crate::draw::{GpuVertex, VertexBuffers};
 use crate::ground::{far_snow, haze};
+use crate::livery::{BearPart as B, PaintShop};
 use crate::penguin::{wrap, Kit, View, TURN_TIME};
 use crate::sim::{Rng, Vec2};
 use crate::wear::{plans, Kind, Place, Tails, Worn};
 use std::f32::consts::{PI, TAU};
 
-const FUR: [f32; 3] = [0.57, 0.55, 0.47];
+// its fur, inner ears, nose and claws are its parts (livery.rs: BearPart, stock as they always were); its pads are
+// each bear's own (pink, blue, black: don't ask, don't tell) and its eyes no part of it
+const EYE: [f32; 3] = [0.02, 0.02, 0.03]; // a cool black (as the ink is): the eyes once shared the nose's colour
 const SNOW_FUR: [f32; 3] = [0.55, 0.56, 0.58];   // a snow-bear's white (as draw_snowbear's)
 const WARM_UP: f32 = 60.0;                        // user: a woken snow-bear goes white to cream over a minute
-const NOSE: [f32; 3] = [0.03, 0.03, 0.04];
 pub const PAD: [f32; 3] = [0.12, 0.11, 0.12];   // black pads (the usual)
 pub const PAD_PINK: [f32; 3] = [0.5, 0.26, 0.3];  // user: pink hints she...
 pub const PAD_BLUE: [f32; 3] = [0.27, 0.36, 0.5]; // ...light blue hints he; black, who's to say (don't ask, don't tell)
-const EAR_IN: [f32; 3] = [0.36, 0.31, 0.28];
-const CLAW: [f32; 3] = [0.2, 0.18, 0.16];
 const TEAR: [f32; 3] = [0.32, 0.45, 0.58];
 pub const AMBLE: f32 = 0.8;       // its walk (world units/s)
 const STRIDE_HZ: f32 = 0.9;       // strides a second at an amble
@@ -104,7 +104,6 @@ impl Bear {
 
     pub fn shown(&self) -> BPose { self.shown }
     /// Its fur: cream, or still part snow if it was a snow-bear a minute ago.
-    fn fur(&self) -> [f32; 3] { let t = self.snow; [FUR[0] + (SNOW_FUR[0] - FUR[0]) * t, FUR[1] + (SNOW_FUR[1] - FUR[1]) * t, FUR[2] + (SNOW_FUR[2] - FUR[2]) * t] }
     /// Straight into the pose its heading and stance want, no paper turn (placed, not arriving).
     pub fn snap_pose(&mut self) { self.shown = BPose::for_heading(self.yaw, self.stance, self.shown); self.shown.stance = self.stance; self.turn = None; }
 
@@ -193,13 +192,13 @@ impl Bear {
         vec![at(0.45, 0.75 + 0.6 * up, 0.0), at(-0.42, 0.62, 0.0), at(0.30, 0.10 + 1.0 * up, -0.08), at(0.30, 0.10 + 1.0 * up, 0.08)]
     }
 
-    pub fn draw(&self, geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32) {
+    pub fn draw(&self, geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32, shop: &PaintShop) {
         let Some(c) = cam.project(self.at.x, self.lift, self.at.y) else { return };
         let Some(u) = cam.project(self.at.x, self.lift + 1.0, self.at.y) else { return };
         let per_world = (u.y - c.y).abs();
         let (pose, sx, sy) = self.on_show(); // (the scarf's tails hang from the same pose: see step)
         let hz = if self.far { 0.78f32.max(haze(self.at.y)) } else { haze(self.at.y) * 0.9 };
-        let mut k = Kit { geo, c, unit: per_world * self.h, dir: pose.dir, sx, sy, aspect, hz, far: far_snow(), fade: self.fade, h: self.h, over: 0.0, pass: 0 };
+        let mut k = Kit { shop, geo, c, unit: per_world * self.h, dir: pose.dir, sx, sy, aspect, hz, far: far_snow(), fade: self.fade, h: self.h, over: 0.0, pass: 0 };
         // roadmap: two passes (user, session 3: the body's cards shouldn't show
         // their seams: "highlighting our bear has knees and elbows... isn't a
         // great look"). First every body card's ink rim (a silhouette), then
@@ -224,15 +223,15 @@ impl Bear {
     fn limb(&self, k: &mut Kit, hip: Vec2, a: f32, bend: f32, lens: (f32, f32), w: f32, shade: f32, paw: Option<Place>, sole: bool) -> Vec2 {
         let knee = hip.add(Vec2::new(0.0, -lens.0).rot(a));
         let foot = knee.add(Vec2::new(0.0, -lens.1).rot(a + bend));
-        self.stick(k, hip, knee, w, self.fur(), shade);
-        self.stick(k, knee, foot, 0.88 * w, self.fur(), shade);
+        self.stick(k, hip, knee, w, shade);
+        self.stick(k, knee, foot, 0.88 * w, shade);
         let worn = paw.and_then(|p| self.worn.get(p));
         Bear::detail(k, |k| match worn {
             Some(g) => k.oval_cloth(foot, 0.62 * w, 0.4 * w, a + bend, &g.cloth, 0.95 * shade),
             None => {
-                k.oval(foot, 0.6 * w, 0.36 * w, a + bend, self.fur(), shade);
+                k.oval_part_toward(foot, 0.6 * w, 0.36 * w, a + bend, B::Fur, shade, SNOW_FUR, self.snow);
                 if sole { k.oval(foot, 0.36 * w, 0.22 * w, a + bend, self.pads, 1.0); }
-                for j in [-1.0f32, 0.0, 1.0] { k.dot(foot.add(Vec2::new(0.28 * w * j, -0.3 * w).rot(a + bend)), 0.04 * w + 0.01, CLAW, shade); }
+                for j in [-1.0f32, 0.0, 1.0] { k.dot_part(foot.add(Vec2::new(0.28 * w * j, -0.3 * w).rot(a + bend)), 0.04 * w + 0.01, B::Claws, shade); }
             }
         });
         foot
@@ -243,12 +242,9 @@ impl Bear {
         match k.pass { 1 => {}, 2 => { k.pass = 0; f(k); k.pass = 2; } _ => f(k) }
     }
 
-    fn stick(&self, k: &mut Kit, a: Vec2, b: Vec2, w: f32, rgb: [f32; 3], shade: f32) {
-        let d = b.sub(a);
-        if d.len() < 1e-5 { return; }
-        let n = Vec2::new(-d.y, d.x).norm().scale(0.5 * w);
-        let e = d.norm().scale(0.25 * w);
-        k.poly(&[a.sub(e).add(n), b.add(e).add(n), b.add(e).sub(n), a.sub(e).sub(n)], rgb, shade);
+    /// A stick of fur from a to b, `w` wide (its fill warming from a snow-bear's white, as the rest of it does).
+    fn stick(&self, k: &mut Kit, a: Vec2, b: Vec2, w: f32, shade: f32) {
+        k.stick_part_toward(a, b, w, 0.25, B::Fur, shade, SNOW_FUR, self.snow);
     }
 
     /// A profile head at `at` (facing +x): skull, snout, nose (up when sniffing), eye, ear.
@@ -257,12 +253,12 @@ impl Bear {
     }
     fn head_inner_side(&self, k: &mut Kit, at: Vec2, s: f32, shade: f32) {
         let up = 0.12 * self.sniff;
-        k.oval(at.add(Vec2::new(-0.12 * s, 0.16 * s)), 0.06 * s, 0.07 * s, 0.0, self.fur(), shade);
-        k.oval(at.add(Vec2::new(-0.12 * s, 0.16 * s)), 0.03 * s, 0.04 * s, 0.0, EAR_IN, shade);
-        k.oval(at, 0.22 * s, 0.16 * s, -0.12 + up, self.fur(), shade);
-        k.oval(at.add(Vec2::new(0.19 * s, -0.04 * s + up * 0.5 * s)), 0.13 * s, 0.09 * s, -0.1 + up, self.fur(), shade);
-        k.dot(at.add(Vec2::new(0.31 * s, -0.02 * s + up * 0.8 * s)), 0.045 * s, NOSE, 1.0);
-        k.dot(at.add(Vec2::new(0.04 * s, 0.05 * s)), 0.024 * s, NOSE, 1.0);
+        k.oval_part_toward(at.add(Vec2::new(-0.12 * s, 0.16 * s)), 0.06 * s, 0.07 * s, 0.0, B::Fur, shade, SNOW_FUR, self.snow);
+        k.oval_part(at.add(Vec2::new(-0.12 * s, 0.16 * s)), 0.03 * s, 0.04 * s, 0.0, B::InnerEars, shade);
+        k.oval_part_toward(at, 0.22 * s, 0.16 * s, -0.12 + up, B::Fur, shade, SNOW_FUR, self.snow);
+        k.oval_part_toward(at.add(Vec2::new(0.19 * s, -0.04 * s + up * 0.5 * s)), 0.13 * s, 0.09 * s, -0.1 + up, B::Fur, shade, SNOW_FUR, self.snow);
+        k.dot_part(at.add(Vec2::new(0.31 * s, -0.02 * s + up * 0.8 * s)), 0.045 * s, B::Nose, 1.0);
+        k.dot(at.add(Vec2::new(0.04 * s, 0.05 * s)), 0.024 * s, EYE, 1.0);
         if self.tears > 0.05 {
             let fall = (self.clock * 0.7).rem_euclid(1.0);
             k.dot(at.add(Vec2::new(0.05 * s, (0.02 - 0.22 * fall) * s)), (0.045 - 0.018 * fall) * s * self.tears, TEAR, 1.0);
@@ -277,14 +273,14 @@ impl Bear {
     fn head_inner_front(&self, k: &mut Kit, at: Vec2, s: f32, shade: f32) {
         let lx = 0.06 * self.look * s;
         for e in [-1.0f32, 1.0] {
-            k.oval(at.add(Vec2::new(0.19 * e * s, 0.17 * s)), 0.07 * s, 0.07 * s, 0.0, self.fur(), shade);
-            k.oval(at.add(Vec2::new(0.19 * e * s, 0.17 * s)), 0.035 * s, 0.035 * s, 0.0, EAR_IN, shade);
+            k.oval_part_toward(at.add(Vec2::new(0.19 * e * s, 0.17 * s)), 0.07 * s, 0.07 * s, 0.0, B::Fur, shade, SNOW_FUR, self.snow);
+            k.oval_part(at.add(Vec2::new(0.19 * e * s, 0.17 * s)), 0.035 * s, 0.035 * s, 0.0, B::InnerEars, shade);
         }
-        k.oval(at, 0.26 * s, 0.23 * s, 0.0, self.fur(), shade);
+        k.oval_part_toward(at, 0.26 * s, 0.23 * s, 0.0, B::Fur, shade, SNOW_FUR, self.snow);
         let up = 0.06 * self.sniff * s;
-        k.oval(at.add(Vec2::new(lx, -0.09 * s + up)), 0.12 * s, 0.09 * s, 0.0, self.fur(), shade * 1.03);
-        k.dot(at.add(Vec2::new(lx * 1.3, -0.06 * s + up)), 0.05 * s, NOSE, 1.0);
-        for e in [-1.0f32, 1.0] { k.dot(at.add(Vec2::new(0.1 * e * s + lx, 0.06 * s)), 0.025 * s, NOSE, 1.0); }
+        k.oval_part_toward(at.add(Vec2::new(lx, -0.09 * s + up)), 0.12 * s, 0.09 * s, 0.0, B::Fur, shade * 1.03, SNOW_FUR, self.snow);
+        k.dot_part(at.add(Vec2::new(lx * 1.3, -0.06 * s + up)), 0.05 * s, B::Nose, 1.0);
+        for e in [-1.0f32, 1.0] { k.dot(at.add(Vec2::new(0.1 * e * s + lx, 0.06 * s)), 0.025 * s, EYE, 1.0); }
         if self.tears > 0.05 {
             for e in [-1.0f32, 1.0] {
                 let fall = (self.clock * 0.7 + 0.37 * e).rem_euclid(1.0);
@@ -301,11 +297,11 @@ impl Bear {
     fn head_inner_back(&self, k: &mut Kit, at: Vec2, s: f32, shade: f32) {
         if self.look.abs() > 0.4 {
             let side = self.look.signum();
-            k.oval(at.add(Vec2::new(0.24 * side * s, -0.05 * s)), 0.11 * s, 0.08 * s, 0.0, self.fur(), shade * 0.95);
-            k.dot(at.add(Vec2::new(0.33 * side * s, -0.04 * s)), 0.04 * s, NOSE, 1.0);
+            k.oval_part_toward(at.add(Vec2::new(0.24 * side * s, -0.05 * s)), 0.11 * s, 0.08 * s, 0.0, B::Fur, shade * 0.95, SNOW_FUR, self.snow);
+            k.dot_part(at.add(Vec2::new(0.33 * side * s, -0.04 * s)), 0.04 * s, B::Nose, 1.0);
         }
-        for e in [-1.0f32, 1.0] { k.oval(at.add(Vec2::new(0.18 * e * s, 0.17 * s)), 0.07 * s, 0.07 * s, 0.0, self.fur(), shade); }
-        k.oval(at, 0.25 * s, 0.22 * s, 0.0, self.fur(), shade);
+        for e in [-1.0f32, 1.0] { k.oval_part_toward(at.add(Vec2::new(0.18 * e * s, 0.17 * s)), 0.07 * s, 0.07 * s, 0.0, B::Fur, shade, SNOW_FUR, self.snow); }
+        k.oval_part_toward(at, 0.25 * s, 0.22 * s, 0.0, B::Fur, shade, SNOW_FUR, self.snow);
         self.hat(k, at.add(Vec2::new(0.0, 0.19 * s)), Vec2::new(0.0, 1.0), 0.26 * s, 0.12 * s, shade);
     }
 
@@ -338,11 +334,11 @@ impl Bear {
             View::Side => {
                 self.limb(k, Vec2::new(0.5, 0.55 + bob), s(0.5), 0.0, lens, 0.2, 0.78, Some(Place::PawFR), false);
                 self.limb(k, Vec2::new(-0.55, 0.58 + bob), s(0.0), 0.15, lens, 0.22, 0.78, Some(Place::PawBR), false);
-                Bear::detail(k, |k| k.oval(Vec2::new(-0.88, 0.76 + bob), 0.07, 0.06, 0.0, self.fur(), 1.0));
-                k.oval(Vec2::new(-0.52, 0.66 + bob), 0.36, 0.33, 0.0, self.fur(), 1.0);
-                k.oval(Vec2::new(0.0, 0.62 + bob), 0.8, 0.34, 0.0, self.fur(), 1.0);
-                k.oval(Vec2::new(0.35, 0.79 + bob), 0.34, 0.2, 0.0, self.fur(), 1.0);
-                k.oval(Vec2::new(0.68, 0.7 + bob), 0.27, 0.19, -0.35, self.fur(), 1.0);
+                Bear::detail(k, |k| k.oval_part_toward(Vec2::new(-0.88, 0.76 + bob), 0.07, 0.06, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow));
+                k.oval_part_toward(Vec2::new(-0.52, 0.66 + bob), 0.36, 0.33, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
+                k.oval_part_toward(Vec2::new(0.0, 0.62 + bob), 0.8, 0.34, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
+                k.oval_part_toward(Vec2::new(0.35, 0.79 + bob), 0.34, 0.2, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
+                k.oval_part_toward(Vec2::new(0.68, 0.7 + bob), 0.27, 0.19, -0.35, B::Fur, 1.0, SNOW_FUR, self.snow);
                 self.scarf(k, Vec2::new(0.66, 0.72 + bob), 0.06, 0.2, 0.3);
                 self.head_side(k, Vec2::new(0.98, 0.66 + bob), 1.0, 1.0);
                 self.limb(k, Vec2::new(0.42, 0.52 + bob), s(0.0), 0.0, lens, 0.22, 1.0, Some(Place::PawFL), false);
@@ -352,11 +348,11 @@ impl Bear {
                 for (x, j, p) in [(-0.3f32, 0.5f32, Place::PawBL), (0.3, 0.0, Place::PawBR)] {
                     let lift = 0.05 * self.stride(j).max(0.0);
                     Bear::detail(k, |k| {
-                        k.oval(Vec2::new(x, 0.08 + lift), 0.13, 0.07, 0.0, self.fur(), 0.72);
+                        k.oval_part_toward(Vec2::new(x, 0.08 + lift), 0.13, 0.07, 0.0, B::Fur, 0.72, SNOW_FUR, self.snow);
                         if let Some(g) = self.worn.get(p) { k.oval_cloth(Vec2::new(x, 0.08 + lift), 0.13, 0.07, 0.0, &g.cloth, 0.7); }
                     });
                 }
-                k.oval(Vec2::new(0.0, 0.64 + bob), 0.55, 0.4, 0.0, self.fur(), 1.0);
+                k.oval_part_toward(Vec2::new(0.0, 0.64 + bob), 0.55, 0.4, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
                 for (x, j, p) in [(-0.3f32, 0.0f32, Place::PawFL), (0.3, 0.5, Place::PawFR)] {
                     let lift = 0.06 * self.stride(j).max(0.0);
                     self.limb(k, Vec2::new(x, 0.55 + bob), 0.0, 0.0, (0.24, 0.25 - lift), 0.22, 1.0, Some(p), false);
@@ -367,36 +363,36 @@ impl Bear {
             View::Back => {
                 self.head_back(k, Vec2::new(0.0, 0.92 + bob), 0.85, 0.85);
                 self.scarf(k, Vec2::new(0.0, 0.95 + bob), 0.28, 0.05, 0.0);
-                k.oval(Vec2::new(0.0, 0.64 + bob), 0.57, 0.42, 0.0, self.fur(), 1.0);
-                Bear::detail(k, |k| k.oval(Vec2::new(0.0, 0.83 + bob), 0.07, 0.06, 0.0, self.fur(), 0.92));
+                k.oval_part_toward(Vec2::new(0.0, 0.64 + bob), 0.57, 0.42, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
+                Bear::detail(k, |k| k.oval_part_toward(Vec2::new(0.0, 0.83 + bob), 0.07, 0.06, 0.0, B::Fur, 0.92, SNOW_FUR, self.snow));
                 for (x, j, p) in [(-0.28f32, 0.0f32, Place::PawBL), (0.28, 0.5, Place::PawBR)] {
                     let lift = 0.12 * self.stride(j).max(0.0);
                     let hip = Vec2::new(x, 0.45 + bob);
                     let foot = Vec2::new(x * 1.05, 0.08 + lift);
-                    self.stick(k, hip, foot, 0.24, self.fur(), 1.0);
+                    self.stick(k, hip, foot, 0.24, 1.0);
                     Bear::detail(k, |k| match self.worn.get(p) {
                         Some(g) => k.oval_cloth(foot, 0.15, 0.09, 0.0, &g.cloth, 0.95),
-                        None => { k.oval(foot, 0.15, 0.09, 0.0, self.fur(), 1.0); if lift > 0.03 { k.oval(foot.add(Vec2::new(0.0, -0.01)), 0.09, 0.055, 0.0, self.pads, 1.0); } }
+                        None => { k.oval_part_toward(foot, 0.15, 0.09, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow); if lift > 0.03 { k.oval(foot.add(Vec2::new(0.0, -0.01)), 0.09, 0.055, 0.0, self.pads, 1.0); } }
                     });
                 }
             }
             View::FrontQ => {
                 self.limb(k, Vec2::new(0.55, 0.55 + bob), s(0.5), 0.0, lens, 0.2, 0.78, Some(Place::PawFR), false);
                 self.limb(k, Vec2::new(-0.35, 0.58 + bob), s(0.0), 0.1, lens, 0.22, 0.78, Some(Place::PawBR), false);
-                k.oval(Vec2::new(-0.35, 0.66 + bob), 0.4, 0.35, 0.0, self.fur(), 1.0);
-                k.oval(Vec2::new(0.05, 0.63 + bob), 0.62, 0.37, -0.05, self.fur(), 1.0);
-                k.oval(Vec2::new(0.35, 0.78 + bob), 0.32, 0.2, 0.0, self.fur(), 1.0);
+                k.oval_part_toward(Vec2::new(-0.35, 0.66 + bob), 0.4, 0.35, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
+                k.oval_part_toward(Vec2::new(0.05, 0.63 + bob), 0.62, 0.37, -0.05, B::Fur, 1.0, SNOW_FUR, self.snow);
+                k.oval_part_toward(Vec2::new(0.35, 0.78 + bob), 0.32, 0.2, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
                 self.scarf(k, Vec2::new(0.42, 0.66 + bob), 0.12, 0.16, 0.4);
                 Bear::detail(k, |k| {
                     // head turned three-quarters toward us
                     let hd = Vec2::new(0.6, 0.66 + bob);
-                    k.oval(hd.add(Vec2::new(-0.12, 0.16)), 0.07, 0.07, 0.0, self.fur(), 0.95);
-                    k.oval(hd.add(Vec2::new(0.1, 0.18)), 0.07, 0.07, 0.0, self.fur(), 1.0);
-                    k.oval(hd, 0.25, 0.21, -0.1, self.fur(), 1.0);
-                    k.oval(hd.add(Vec2::new(0.14, -0.08 + 0.05 * self.sniff)), 0.13, 0.09, -0.3, self.fur(), 1.03);
-                    k.dot(hd.add(Vec2::new(0.24, -0.08 + 0.06 * self.sniff)), 0.048, NOSE, 1.0);
-                    k.dot(hd.add(Vec2::new(-0.02, 0.06)), 0.022, NOSE, 1.0);
-                    k.dot(hd.add(Vec2::new(0.12, 0.06)), 0.025, NOSE, 1.0);
+                    k.oval_part_toward(hd.add(Vec2::new(-0.12, 0.16)), 0.07, 0.07, 0.0, B::Fur, 0.95, SNOW_FUR, self.snow);
+                    k.oval_part_toward(hd.add(Vec2::new(0.1, 0.18)), 0.07, 0.07, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
+                    k.oval_part_toward(hd, 0.25, 0.21, -0.1, B::Fur, 1.0, SNOW_FUR, self.snow);
+                    k.oval_part_toward(hd.add(Vec2::new(0.14, -0.08 + 0.05 * self.sniff)), 0.13, 0.09, -0.3, B::Fur, 1.03, SNOW_FUR, self.snow);
+                    k.dot_part(hd.add(Vec2::new(0.24, -0.08 + 0.06 * self.sniff)), 0.048, B::Nose, 1.0);
+                    k.dot(hd.add(Vec2::new(-0.02, 0.06)), 0.022, EYE, 1.0);
+                    k.dot(hd.add(Vec2::new(0.12, 0.06)), 0.025, EYE, 1.0);
                     self.hat(k, hd.add(Vec2::new(0.0, 0.19)), Vec2::new(0.1, 1.0).norm(), 0.26, 0.12, 1.0);
                 });
                 self.limb(k, Vec2::new(0.42, 0.52 + bob), s(0.0), 0.0, lens, 0.22, 1.0, Some(Place::PawFL), false);
@@ -406,9 +402,9 @@ impl Bear {
                 self.head_side(k, Vec2::new(0.72, 0.8 + bob), 0.85, 0.85);
                 self.limb(k, Vec2::new(0.45, 0.58 + bob), s(0.5), 0.0, lens, 0.2, 0.78, Some(Place::PawFR), false);
                 self.scarf(k, Vec2::new(0.55, 0.85 + bob), 0.06, 0.16, 0.5);
-                k.oval(Vec2::new(0.1, 0.66 + bob), 0.6, 0.35, 0.08, self.fur(), 1.0);
-                k.oval(Vec2::new(-0.42, 0.64 + bob), 0.42, 0.38, 0.0, self.fur(), 1.0);
-                Bear::detail(k, |k| k.oval(Vec2::new(-0.62, 0.8 + bob), 0.07, 0.06, 0.0, self.fur(), 0.92));
+                k.oval_part_toward(Vec2::new(0.1, 0.66 + bob), 0.6, 0.35, 0.08, B::Fur, 1.0, SNOW_FUR, self.snow);
+                k.oval_part_toward(Vec2::new(-0.42, 0.64 + bob), 0.42, 0.38, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
+                Bear::detail(k, |k| k.oval_part_toward(Vec2::new(-0.62, 0.8 + bob), 0.07, 0.06, 0.0, B::Fur, 0.92, SNOW_FUR, self.snow));
                 self.limb(k, Vec2::new(0.35, 0.55 + bob), s(0.0), 0.0, lens, 0.22, 1.0, Some(Place::PawFL), false);
                 self.limb(k, Vec2::new(-0.4, 0.5 + bob), s(0.5), 0.15, lens, 0.25, 1.0, Some(Place::PawBL), true);
                 self.limb(k, Vec2::new(-0.2, 0.5 + bob), s(0.0), 0.15, lens, 0.24, 0.9, Some(Place::PawBR), true);
@@ -434,15 +430,15 @@ impl Bear {
         match view {
             View::Front => {
                 for (x, p) in [(-0.24f32, Place::PawBL), (0.24, Place::PawBR)] { self.limb(k, Vec2::new(x + wig, 0.48), 0.0, 0.0, (0.22, 0.22), 0.26, 1.0, Some(p), true); }
-                k.oval(Vec2::new(wig, 1.05), 0.48, 0.68, wig, self.fur(), 1.0);
+                k.oval_part_toward(Vec2::new(wig, 1.05), 0.48, 0.68, wig, B::Fur, 1.0, SNOW_FUR, self.snow);
                 for (side, p) in [(-1.0f32, Place::PawFL), (1.0, Place::PawFR)] { self.limb(k, Vec2::new(0.4 * side + wig, 1.48), arm(side), 0.1 * side, (0.33, 0.3), 0.2, 1.0, Some(p), false); }
                 self.scarf(k, Vec2::new(wig, 1.66), 0.3, 0.06, wig);
                 self.head_front(k, Vec2::new(wig * 1.3, 1.9), 1.0, 1.0);
             }
             View::Back => {
                 for (x, p) in [(-0.24f32, Place::PawBL), (0.24, Place::PawBR)] { self.limb(k, Vec2::new(x, 0.48), 0.0, 0.0, (0.22, 0.22), 0.26, 1.0, Some(p), false); }
-                k.oval(Vec2::new(0.0, 1.05), 0.5, 0.7, toss * 0.3, self.fur(), 1.0);
-                Bear::detail(k, |k| k.oval(Vec2::new(0.0, 0.5), 0.07, 0.06, 0.0, self.fur(), 0.92));
+                k.oval_part_toward(Vec2::new(0.0, 1.05), 0.5, 0.7, toss * 0.3, B::Fur, 1.0, SNOW_FUR, self.snow);
+                Bear::detail(k, |k| k.oval_part_toward(Vec2::new(0.0, 0.5), 0.07, 0.06, 0.0, B::Fur, 0.92, SNOW_FUR, self.snow));
                 self.scarf(k, Vec2::new(0.0, 1.68), 0.3, 0.06, 0.0);
                 self.head_back(k, Vec2::new(toss, 1.9), 1.0, 1.0);
                 for (side, p) in [(-1.0f32, Place::PawFL), (1.0, Place::PawFR)] { self.limb(k, Vec2::new(0.42 * side, 1.48), arm(side), 0.25 * side * self.maul, (0.33, 0.3), 0.2, 1.0, Some(p), false); }
@@ -451,8 +447,8 @@ impl Bear {
                 // side-on: leaning a little forward, the far arm behind, the near one out
                 self.limb(k, Vec2::new(0.1, 1.45), 0.25 + 2.2 * self.reach + 1.0 * self.maul * (t * 8.0 + PI).sin().abs(), -0.2, (0.33, 0.3), 0.19, 0.78, Some(Place::PawFR), false);
                 self.limb(k, Vec2::new(-0.05, 0.48), 0.1, -0.1, (0.24, 0.22), 0.27, 0.8, Some(Place::PawBR), false);
-                Bear::detail(k, |k| k.oval(Vec2::new(-0.18, 0.42), 0.07, 0.06, 0.0, self.fur(), 0.92));
-                k.oval(Vec2::new(0.0, 1.02), 0.4, 0.72, -0.1, self.fur(), 1.0);
+                Bear::detail(k, |k| k.oval_part_toward(Vec2::new(-0.18, 0.42), 0.07, 0.06, 0.0, B::Fur, 0.92, SNOW_FUR, self.snow));
+                k.oval_part_toward(Vec2::new(0.0, 1.02), 0.4, 0.72, -0.1, B::Fur, 1.0, SNOW_FUR, self.snow);
                 self.scarf(k, Vec2::new(0.12, 1.62), 0.06, 0.18, 0.2);
                 self.head_side(k, Vec2::new(0.24, 1.86), 1.0, 1.0);
                 self.limb(k, Vec2::new(0.06, 0.48), -0.1, 0.1, (0.24, 0.22), 0.28, 1.0, Some(Place::PawBL), false);
@@ -470,19 +466,19 @@ impl Bear {
     fn draw_sitting(&self, k: &mut Kit, view: View) {
         match view {
             View::Front => {
-                k.oval(Vec2::new(0.0, 0.5), 0.52, 0.45, 0.0, self.fur(), 1.0);
+                k.oval_part_toward(Vec2::new(0.0, 0.5), 0.52, 0.45, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
                 for (x, p) in [(-0.34f32, Place::PawBL), (0.34, Place::PawBR)] {
                     let foot = Vec2::new(x, 0.1);
                     Bear::detail(k, |k| match self.worn.get(p) {
                         Some(g) => k.oval_cloth(foot, 0.14, 0.11, 0.0, &g.cloth, 0.95),
                         None => {
-                            k.oval(foot, 0.14, 0.11, 0.0, self.fur(), 1.0);
+                            k.oval_part_toward(foot, 0.14, 0.11, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
                             k.oval(foot.add(Vec2::new(0.0, -0.01)), 0.08, 0.065, 0.0, self.pads, 1.0);
                             for j in [-1.0f32, 0.0, 1.0] { k.dot(foot.add(Vec2::new(0.06 * j, 0.07)), 0.022, self.pads, 1.0); }
                         }
                     });
                 }
-                k.oval(Vec2::new(0.0, 0.96), 0.4, 0.36, 0.0, self.fur(), 1.0);
+                k.oval_part_toward(Vec2::new(0.0, 0.96), 0.4, 0.36, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
                 // roadmap: the forelegs: at rest, hanging a little out; clapping, each
                 // paw reaches (a two-link reach, elbow low) for a spot before the chest,
                 // the gap between them opening and closing; blended by `clap`
@@ -507,9 +503,9 @@ impl Bear {
                 self.head_front(k, Vec2::new(0.0, 1.38), 1.0, 1.0);
             }
             View::Back => {
-                k.oval(Vec2::new(0.0, 0.5), 0.56, 0.46, 0.0, self.fur(), 1.0);
-                Bear::detail(k, |k| k.oval(Vec2::new(0.0, 0.07), 0.07, 0.05, 0.0, self.fur(), 0.92));
-                k.oval(Vec2::new(0.0, 0.96), 0.42, 0.37, 0.0, self.fur(), 1.0);
+                k.oval_part_toward(Vec2::new(0.0, 0.5), 0.56, 0.46, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
+                Bear::detail(k, |k| k.oval_part_toward(Vec2::new(0.0, 0.07), 0.07, 0.05, 0.0, B::Fur, 0.92, SNOW_FUR, self.snow));
+                k.oval_part_toward(Vec2::new(0.0, 0.96), 0.42, 0.37, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
                 self.scarf(k, Vec2::new(0.0, 1.17), 0.28, 0.055, 0.0);
                 self.head_back(k, Vec2::new(0.06 * self.look, 1.38), 1.0, 1.0);
             }
@@ -518,11 +514,11 @@ impl Bear {
                 let beat = (self.clock * 13.0).sin();
                 let lift = self.clap * 1.25;
                 self.limb(k, Vec2::new(0.28, 0.75), -0.05 + lift + 0.15 * self.clap * beat, 0.5 * self.clap, (0.3, 0.32), 0.18, 0.78, Some(Place::PawFR), false);
-                Bear::detail(k, |k| k.oval(Vec2::new(-0.45, 0.07), 0.07, 0.05, 0.0, self.fur(), 0.92));
-                k.oval(Vec2::new(-0.1, 0.42), 0.42, 0.36, 0.0, self.fur(), 1.0);
-                k.oval(Vec2::new(0.06, 0.84), 0.35, 0.5, -0.22, self.fur(), 1.0);
+                Bear::detail(k, |k| k.oval_part_toward(Vec2::new(-0.45, 0.07), 0.07, 0.05, 0.0, B::Fur, 0.92, SNOW_FUR, self.snow));
+                k.oval_part_toward(Vec2::new(-0.1, 0.42), 0.42, 0.36, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
+                k.oval_part_toward(Vec2::new(0.06, 0.84), 0.35, 0.5, -0.22, B::Fur, 1.0, SNOW_FUR, self.snow);
                 Bear::detail(k, |k| {
-                    k.oval(Vec2::new(0.18, 0.08), 0.17, 0.08, 0.0, self.fur(), 1.0);
+                    k.oval_part_toward(Vec2::new(0.18, 0.08), 0.17, 0.08, 0.0, B::Fur, 1.0, SNOW_FUR, self.snow);
                     if let Some(g) = self.worn.get(Place::PawBL) { k.oval_cloth(Vec2::new(0.18, 0.08), 0.17, 0.08, 0.0, &g.cloth, 0.95); }
                 });
                 self.scarf(k, Vec2::new(0.22, 1.14), 0.06, 0.17, 0.4);
@@ -571,7 +567,7 @@ pub fn draw_snowbear(geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspe
     let Some(c) = cam.project(at.x, lift, at.y) else { return };
     let Some(u) = cam.project(at.x, lift + 1.0, at.y) else { return };
     let unit = (u.y - c.y).abs() * h;
-    let mut k = Kit { geo, c, unit, dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz: haze(at.y) * 0.9, far: far_snow(), fade: 1.0, h, over: 0.0, pass: 0 };
+    let mut k = Kit { shop: crate::livery::PaintShop::stock_ref(), geo, c, unit, dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz: haze(at.y) * 0.9, far: far_snow(), fade: 1.0, h, over: 0.0, pass: 0 };
     let base = (built / 0.4).clamp(0.0, 1.0);
     let body = ((built - 0.4) / 0.3).clamp(0.0, 1.0);
     let head = ((built - 0.7) / 0.3).clamp(0.0, 1.0);
@@ -594,13 +590,13 @@ pub fn draw_snowbear(geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspe
 // above it, and a drift at its foot. Drawn upright facing us, like every
 // card, at the den's depth (a bear going in or out is just in front of it,
 // fading into the dark of the mouth).
-pub fn draw_den(geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32, at: Vec2, lift: f32) {
-    const SNOW: [f32; 3] = SNOW_FUR;
-    const DARK: [f32; 3] = [0.015, 0.016, 0.035];
+pub fn draw_den(geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f32, at: Vec2, lift: f32, shop: &crate::livery::PaintShop) {
+    use crate::livery::DenPart as D;
     let Some(c) = cam.project(at.x, lift, at.y) else { return };
     let Some(u) = cam.project(at.x, lift + 1.0, at.y) else { return };
     let unit = (u.y - c.y).abs();
-    let mut k = Kit { geo, c, unit, dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz: haze(at.y) * 0.9, far: far_snow(), fade: 1.0, h: 1.0, over: 0.0, pass: 0 };
+    // (its parts' uvs from the den's own frame: a plaid den keeps its plaid as the view pans across it)
+    let mut k = Kit { shop, geo, c, unit, dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz: haze(at.y) * 0.9, far: far_snow(), fade: 1.0, h: 1.0, over: 0.0, pass: 0 };
     let arch = |cx: f32, rx: f32, ry: f32, n: usize| -> Vec<Vec2> {
         (0..=n).map(|j| { let a = PI * j as f32 / n as f32; Vec2::new(cx + rx * a.cos(), ry * a.sin()) }).collect()
     };
@@ -609,23 +605,22 @@ pub fn draw_den(geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspect: f
     let lump = arch(0.55, 0.8, 1.38, 16);
     for pass in [1u8, 2] {
         k.pass = pass;
-        k.poly(&dome, SNOW, 1.0);
-        k.poly(&lump, SNOW, 1.0);
+        k.poly_part(&dome, D::Dome, 1.0);
+        k.poly_part(&lump, D::Dome, 1.0);
     }
-    k.pass = 0;
-    // its shaded side (a card folded away from the light)
+    // its shaded side (a card folded away from the light): the dome's own paint, in shade
     let shade: Vec<Vec2> = (0..=10).map(|j| { let a = 0.5 * PI * j as f32 / 10.0; Vec2::new(1.55 * a.cos(), 1.2 * a.sin()) })
         .chain([Vec2::new(0.55, 0.0)]).collect();
     k.pass = 2;
-    k.poly(&shade, SNOW, 0.86);
+    k.poly_part(&shade, D::Dome, 0.86);
     // the mouth, the overhang over it, the drift at its foot
     k.pass = 0;
-    k.poly(&arch(-0.2, 0.52, 0.74, 16), DARK, 1.0);
+    k.poly_part(&arch(-0.2, 0.52, 0.74, 16), D::Mouth, 1.0);
     let (outer, inner) = (arch(-0.2, 0.6, 0.84, 16), arch(-0.2, 0.5, 0.72, 16));
     k.pass = 2;
-    for j in 0..16 { k.poly(&[outer[j], outer[j + 1], inner[j + 1], inner[j]], SNOW, 1.05); } // a crescent, quad by quad (a fan wants convex)
+    for j in 0..16 { k.poly_part(&[outer[j], outer[j + 1], inner[j + 1], inner[j]], D::Overhang, 1.05); } // a crescent, quad by quad (a fan wants convex)
     k.pass = 0;
-    k.oval(Vec2::new(-0.1, 0.02), 1.75, 0.07, 0.0, SNOW, 0.97);
+    k.oval_part(Vec2::new(-0.1, 0.02), 1.75, 0.07, 0.0, D::Drift, 0.97);
 }
 
 /// A snowball rolling away across the snow (a snow-bear's head, ears, tail).
@@ -633,13 +628,171 @@ pub fn draw_snowball(geo: &mut VertexBuffers<GpuVertex, u32>, cam: &Camera, aspe
     let Some(c) = cam.project(at.x, lift + r, at.y) else { return };
     let Some(u) = cam.project(at.x, lift + r + 1.0, at.y) else { return };
     let unit = (u.y - c.y).abs();
-    let mut k = Kit { geo, c, unit, dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz: haze(at.y) * 0.9, far: far_snow(), fade, h: 1.0, over: 0.0, pass: 0 };
+    let mut k = Kit { shop: crate::livery::PaintShop::stock_ref(), geo, c, unit, dir: 1.0, sx: 1.0, sy: 1.0, aspect, hz: haze(at.y) * 0.9, far: far_snow(), fade, h: 1.0, over: 0.0, pass: 0 };
     k.oval(Vec2::new(0.0, 0.0), r, r, 0.0, [0.55, 0.56, 0.58], 1.0);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // roadmap: every way a bear is drawn: each stance in each of the five
+    // views (a paper turn's settled pose: snap_pose), then walking, sniffing,
+    // weeping, looking aside, mauling, scratching on a pine, reaching up,
+    // clapping, half warmed from a snow-bear, and far off. Close (z 1.5) so no
+    // haze mixes in, but for the far one. As drawings the paint-by-numbers
+    // check can call.
+    type Draw = Box<dyn Fn(&mut VertexBuffers<GpuVertex, u32>, &PaintShop)>;
+    fn every_pose() -> Vec<(String, Draw)> {
+        let cam = Camera::new(1.0 / 8.0, crate::scene::horizon(0.0));
+        let mut rng = Rng::new(21);
+        let mut out: Vec<(String, Draw)> = Vec::new();
+        let mut one = |name: String, f: &dyn Fn(&mut Bear)| {
+            let mut b = Bear::new(1, Vec2::new(0.0, 1.5), &mut rng);
+            b.snow = 0.0;
+            f(&mut b);
+            b.snap_pose();
+            for _ in 0..20 { b.step(0.05); }
+            out.push((name, Box::new(move |g: &mut VertexBuffers<GpuVertex, u32>, s: &PaintShop| b.draw(g, &cam, 16.0 / 9.0, s))));
+        };
+        for (sn, st) in [("fours", Stance::Fours), ("standing", Stance::Standing), ("sitting", Stance::Sitting)] {
+            for (vn, yaw) in [("front", 0.0f32), ("front_q", 0.8), ("side", 1.57), ("back_q", 2.35), ("back", 3.1)] {
+                one(format!("{sn}_{vn}"), &move |b| { b.stance = st; b.yaw = yaw; });
+            }
+        }
+        one("walking".into(), &|b| { b.yaw = 1.57; b.speed = AMBLE; });
+        one("sniffing".into(), &|b| { b.yaw = 1.57; b.sniff = 1.0; });
+        one("weeping".into(), &|b| { b.stance = Stance::Sitting; b.tears = 1.0; });
+        one("looking".into(), &|b| { b.stance = Stance::Sitting; b.yaw = 3.1; b.look = 1.0; });
+        one("mauling".into(), &|b| { b.stance = Stance::Standing; b.yaw = 3.1; b.maul = 1.0; });
+        one("scratching".into(), &|b| { b.stance = Stance::Standing; b.wiggle = 1.0; });
+        one("reaching".into(), &|b| { b.stance = Stance::Standing; b.reach = 1.0; });
+        one("clapping".into(), &|b| { b.stance = Stance::Sitting; b.clap = 1.0; });
+        one("snowy".into(), &|b| b.snow = 0.5);
+        one("far".into(), &|b| { b.far = true; b.yaw = 1.57; });
+        out
+    }
+
+    #[test]
+    fn every_part_is_named_in_every_pose_paint_by_numbers() {
+        let poses = every_pose();
+        let refs: Vec<(String, &dyn Fn(&mut VertexBuffers<GpuVertex, u32>, &PaintShop))> = poses.iter().map(|(n, f)| (n.clone(), f.as_ref() as &dyn Fn(&mut _, &_))).collect();
+        crate::livery::numbers::check(crate::livery::Species::Bear, &refs);
+    }
+
+    // roadmap: the den as the green draws it: near, panned well to one side,
+    // and far back in the haze. Near is close (z 1.5) so no haze mixes in and
+    // the check's colours compare exactly (as the bear's poses). As drawings the paint-by-numbers check can call.
+    fn den_poses() -> Vec<(String, Draw)> {
+        let near = Camera::new(1.0 / 8.0, crate::scene::horizon(0.0));
+        vec![
+            ("near".into(), Box::new(move |g: &mut VertexBuffers<GpuVertex, u32>, s: &PaintShop| draw_den(g, &near, 16.0 / 9.0, Vec2::new(0.0, 1.5), 0.0, s)) as Draw),
+            ("panned".into(), Box::new(move |g: &mut VertexBuffers<GpuVertex, u32>, s: &PaintShop| draw_den(g, &near.at_x(2.5), 16.0 / 9.0, Vec2::new(0.0, 1.5), 0.0, s))),
+            ("far".into(), Box::new(move |g: &mut VertexBuffers<GpuVertex, u32>, s: &PaintShop| draw_den(g, &near, 16.0 / 9.0, Vec2::new(1.0, 9.0), 0.0, s))),
+        ]
+    }
+
+    #[test]
+    fn every_part_of_the_den_is_named_paint_by_numbers() {
+        let poses = den_poses();
+        let refs: Vec<(String, &dyn Fn(&mut VertexBuffers<GpuVertex, u32>, &PaintShop))> = poses.iter().map(|(n, f)| (n.clone(), f.as_ref() as &dyn Fn(&mut _, &_))).collect();
+        crate::livery::numbers::check(crate::livery::Species::Den, &refs);
+    }
+
+    // roadmap: a plaid den keeps its plaid as the view pans (Dustan, session 4):
+    // drawn with the camera here and then 2.5 to the side, every vertex is
+    // the same shape moved over, and carries exactly the same uv and pattern,
+    // so the weave rides with the den rather than sliding across it.
+    #[test]
+    fn a_plaid_den_keeps_its_plaid_as_the_view_pans() {
+        use crate::fabric::{Cloth, Spec, Weave};
+        use crate::livery::{DenPart as D, Finish};
+        let mut shop = PaintShop::stock();
+        shop.set(D::Dome, Finish::with(Cloth::from_spec(Spec::new(Weave::Tartan(crate::fabric::Sett::Royal), &[[0.50, 0.06, 0.08], [0.05, 0.05, 0.06], [0.55, 0.55, 0.50]])), None));
+        shop.set(D::Overhang, Finish::with(Cloth::from_spec(Spec::new(Weave::Gingham, &[[0.58, 0.56, 0.52], [0.50, 0.06, 0.08]])), None));
+        let cam = Camera::new(1.0 / 8.0, crate::scene::horizon(0.0));
+        let (mut here, mut there) = (VertexBuffers::new(), VertexBuffers::new());
+        draw_den(&mut here, &cam, 16.0 / 9.0, Vec2::new(0.0, 3.0), 0.0, &shop);
+        draw_den(&mut there, &cam.at_x(2.5), 16.0 / 9.0, Vec2::new(0.0, 3.0), 0.0, &shop);
+        assert_eq!(here.vertices.len(), there.vertices.len());
+        assert!(here.vertices.iter().any(|v| v.pattern != 0), "the plaid is drawn");
+        let dx = there.vertices[0].pos[0] - here.vertices[0].pos[0];
+        assert!(dx.abs() > 0.05, "the view did pan");
+        for (a, b) in here.vertices.iter().zip(&there.vertices) {
+            assert_eq!((a.uv, a.pattern), (b.uv, b.pattern), "the weave rides with the den");
+            assert!((b.pos[0] - a.pos[0] - dx).abs() < 1e-4 && (b.pos[1] - a.pos[1]).abs() < 1e-4, "the den only slides over");
+        }
+    }
+
+    // roadmap: the den loud, in stock, and dressed (a red tartan dome, a cream
+    // gingham overhang, the mouth left dark), to out/den_numbers.png.
+    // cargo test --release mirror_den_numbers -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn mirror_den_numbers() {
+        use crate::fabric::{Cloth, Spec, Weave};
+        use crate::livery::{DenPart as D, Finish};
+        let mut dressed = PaintShop::stock();
+        dressed.set(D::Dome, Finish::with(Cloth::from_spec(Spec::new(Weave::Tartan(crate::fabric::Sett::Royal), &[[0.50, 0.06, 0.08], [0.05, 0.05, 0.06], [0.55, 0.55, 0.50]])), None));
+        dressed.set(D::Overhang, Finish::with(Cloth::from_spec(Spec::new(Weave::Gingham, &[[0.58, 0.56, 0.52], [0.50, 0.06, 0.08]])), None));
+        let shops = [crate::livery::numbers::loud(crate::livery::Species::Den), PaintShop::stock(), dressed];
+        let (w, h) = (1500usize, 400usize);
+        let a = w as f32 / h as f32;
+        let cam = Camera::new(1.0 / 8.0, crate::scene::horizon(0.0));
+        let mut geo = VertexBuffers::new();
+        for (i, shop) in shops.iter().enumerate() {
+            let start = geo.vertices.len();
+            draw_den(&mut geo, &cam, 16.0 / 9.0, Vec2::new(0.0, 3.0), 0.0, shop);
+            let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+            for v in &geo.vertices[start..] { for j in 0..2 { lo[j] = lo[j].min(v.pos[j]); hi[j] = hi[j].max(v.pos[j]); } }
+            let cw = 2.0 * a / 3.0;
+            let k = (0.9 * cw / ((hi[0] - lo[0]) * 16.0 / 9.0)).min(1.7 / (hi[1] - lo[1]));
+            let cx = -a + cw * (i as f32 + 0.5);
+            for v in &mut geo.vertices[start..] { v.pos = [(cx + (v.pos[0] - 0.5 * (lo[0] + hi[0])) * 16.0 / 9.0 * k) / a, (v.pos[1] - 0.5 * (lo[1] + hi[1])) * k]; }
+        }
+        std::fs::create_dir_all("out").unwrap();
+        crate::mirror::save_png("out/den_numbers.png", &crate::mirror::raster(&geo, w, h, 2, crate::gpu::CLEAR_RGB), w, h).unwrap();
+    }
+
+
+    // roadmap: the contact sheet: every pose loud (top), and dressed (bottom:
+    // a white-plaid fur, as Dustan imagined, with rose inner ears), to
+    // out/bear_numbers.png.
+    // cargo test --release mirror_bear_numbers -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn mirror_bear_numbers() {
+        use crate::fabric::{Cloth, Spec, Weave};
+        use crate::livery::Finish;
+        let loud = crate::livery::numbers::loud(crate::livery::Species::Bear);
+        let mut dressed = PaintShop::stock();
+        dressed.set(B::Fur, Finish::with(Cloth::from_spec(Spec::new(Weave::Windowpane, &[[0.57, 0.55, 0.47], [0.61, 0.61, 0.61]])), None)); // white lines on the cream
+        dressed.set(B::InnerEars, Finish::plain([0.50, 0.26, 0.30]));
+        let poses = every_pose();
+        let n = poses.len();
+        let cols = 13;
+        let rows = n.div_ceil(cols);
+        let (w, h) = (2200usize, 340 * rows * 2);
+        let a = w as f32 / h as f32;
+        let mut geo = VertexBuffers::new();
+        for (half, shop) in [&loud, &dressed].into_iter().enumerate() {
+            for (i, (_, draw)) in poses.iter().enumerate() {
+                let start = geo.vertices.len();
+                draw(&mut geo, shop);
+                let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+                for v in &geo.vertices[start..] { for j in 0..2 { lo[j] = lo[j].min(v.pos[j]); hi[j] = hi[j].max(v.pos[j]); } }
+                let cw = 2.0 * a / cols as f32;
+                let ch = 2.0 / (2 * rows) as f32;
+                let k = (0.9 * cw / ((hi[0] - lo[0]) * 16.0 / 9.0).max(1e-4)).min(0.9 * ch / (hi[1] - lo[1]).max(1e-4));
+                let row = half * rows + i / cols;
+                let (cx, cy) = (-a + cw * ((i % cols) as f32 + 0.5), 1.0 - ch * (row as f32 + 0.5));
+                for v in &mut geo.vertices[start..] { v.pos = [(cx + (v.pos[0] - 0.5 * (lo[0] + hi[0])) * 16.0 / 9.0 * k) / a, cy + (v.pos[1] - 0.5 * (lo[1] + hi[1])) * k]; }
+            }
+        }
+        std::fs::create_dir_all("out").unwrap();
+        crate::mirror::save_png("out/bear_numbers.png", &crate::mirror::raster(&geo, w, h, 2, crate::gpu::CLEAR_RGB), w, h).unwrap();
+        eprintln!("out/bear_numbers.png: {}", poses.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" "));
+    }
 
     #[test]
     fn a_bear_rears_up_by_a_paper_flop_and_its_views_snap_to_what_it_has() {
@@ -697,7 +850,7 @@ mod tests {
                 for c in [candy_plaid(), candy_plaid()] { let _ = b.worn.put_on(g(Kind::Socks, c)); }
             }
             for _ in 0..40 { b.step(1.0 / 60.0); }
-            b.draw(&mut geo, &cam, a);
+            b.draw(&mut geo, &cam, a, PaintShop::stock_ref());
         }
         save_png("/home/claude/out/bears.png", &raster(&geo, w, h, 2, crate::gpu::CLEAR_RGB), w, h).unwrap();
     }

@@ -72,7 +72,7 @@ impl Body {
     fn drawn(&self) -> VertexBuffers<GpuVertex, u32> {
         let mut geo = VertexBuffers::new();
         let cam = own_cam();
-        match self { Body::Bear(b) => b.draw(&mut geo, &cam, 1.0), Body::Deer(d) => d.draw(&mut geo, &cam, 1.0), Body::Penguin(p) => p.draw(&mut geo, &cam, 1.0), Body::Elf { p, .. } => p.draw(&mut geo, &cam, 1.0) }
+        match self { Body::Bear(b) => b.draw(&mut geo, &cam, 1.0, crate::livery::PaintShop::stock_ref()), Body::Deer(d) => d.draw(&mut geo, &cam, 1.0, crate::livery::PaintShop::stock_ref()), Body::Penguin(p) => p.draw(&mut geo, &cam, 1.0, crate::livery::PaintShop::stock_ref()), Body::Elf { p, .. } => p.draw(&mut geo, &cam, 1.0) }
         geo
     }
 }

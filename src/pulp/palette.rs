@@ -52,6 +52,32 @@ fn put(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, p: Vec2, color: [f3
 }
 
 /// A filled circle.
+// roadmap: a tint disc (session 3's skin tint, session 4's baubles): a pale
+// hue wheel, white in the middle (no tint), out toward each hue more of it,
+// in rings, on a dark rim; its tack where the tint is (lit while held).
+pub fn tint_disc(geo: &mut VertexBuffers<GpuVertex, u32>, a: f32, tc: Vec2, tr: f32, tint: Option<(f32, f32)>, held: bool) {
+    use super::oklch::Lch;
+    const SHOW_C: f32 = 0.10; // how colourful its painted hues are: a pale wheel
+    let (rings, hues) = (5, 36);
+    let at = |k: usize, ring: usize| {
+        let (h, s) = (std::f32::consts::TAU * k as f32 / hues as f32, ring as f32 / rings as f32);
+        let col = Lch { l: 0.93 - 0.08 * s, c: SHOW_C * s, h }.into_gamut().rgb();
+        (tc.add(Vec2::new(h.cos(), h.sin()).scale(tr * s)), [col[0], col[1], col[2], 1.0])
+    };
+    disk(geo, a, tc, tr * 1.08, [0.04, 0.05, 0.03, 0.95]);
+    for k in 0..hues {
+        for ring in 0..rings {
+            let (p00, c00) = at(k, ring); let (p10, c10) = at(k + 1, ring);
+            let (p01, c01) = at(k, ring + 1); let (p11, c11) = at(k + 1, ring + 1);
+            let i = geo.vertices.len() as u32;
+            for (p, c) in [(p00, c00), (p10, c10), (p11, c11), (p01, c01)] { geo.vertices.push(GpuVertex::flat([p.x / a, p.y], c)); }
+            geo.indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
+        }
+    }
+    let tip = tint.map_or(tc, |(h, s)| tc.add(Vec2::new(h.cos(), h.sin()).scale(tr * s)));
+    tack(geo, a, tip, 0.010f32.max(0.09 * tr), held); // (a big disc, a tack to match; the barber's small one keeps 0.010)
+}
+
 pub fn disk(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, c: Vec2, r: f32, color: [f32; 4]) {
     let n = 20;
     let mid = put(geo, aspect, c, color);
@@ -359,7 +385,7 @@ impl Loupe {
             }
             if ring.len() < 3 { continue; }
             let first = geo.vertices.len() as u32;
-            for (p, c, uv) in &ring { geo.vertices.push(GpuVertex { pos: [p.x / aspect, p.y], color: *c, alt, uv: *uv, pattern }); }
+            for (p, c, uv) in &ring { geo.vertices.push(GpuVertex { pos: [p.x / aspect, p.y], color: *c, alt, uv: *uv, pattern, fx: 0 }); }
             for j in 1..ring.len() as u32 - 1 { geo.indices.extend([first, first + j, first + j + 1]); }
         }
     }
