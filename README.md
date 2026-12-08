@@ -2,7 +2,11 @@
 
 Tinsel is a polar bear.   Tinsel lives amongst elves, sent by someone to decorate his forest home.  Tinsel is a screen idyl or screen saver - watch stories unfold across 1 or perhaps 5 monitors in popup book scenes.   Tinsel is a visual puzzle - open preferences and learn what the glyphs do - they usually immediately effect the background screen and characters.  Tinsel is quite customizable, featuring roughly 10^1810 unique preference states, for any person that just wants everything just so.     
 
-Tinsel features Paper-puppet elves in a blue-hour winter, out to decorate the pines, more or less well. Polar bears keep a den, reindeer graze, and penguins drill in 3 × 3 invasive species formations.  The northern lights come and go as they like.  The sky features real constellations obscured by snow and aurora glow.
+Tinsel features Paper-puppet elves in a blue-hour winter, out to decorate the pines, more or less well. Polar bears keep a den, reindeer graze, and penguins drill in 3 × 3 invasive species formations.  The northern lights come and go as they like.  The sky features real constellations obscured by snow and aurora glow.  You can dress the flora and fauna in prints of your design- in a paint by number way.  
+
+Tinsel can be as relaxing or dark comedy as you like - a study in unique snowflakes (cut randomly by toddler elves) falling from a sky ablaze with aurora, a near empty stretch of nature covered in snow glitter mylar, or penguins throwing snowballs at shivering elves edging them closer to a polar bear... you can adjust these things in settings (or just compile and run tinsel without parameters to reach preference settings).
+
+TINSEL NEW FEATURES: in preference mode - space bar launches paint by number thing picker, actor & object painting & visual effects = tartan christmas trees & plaid polar bears.  Weather changes. 
 
 Tinsel runs as:
 a Windows screen saver (.scr) from windows/system32
