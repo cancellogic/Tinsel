@@ -190,13 +190,12 @@ impl Cloth {
             Weave::Stripes => vec![one(pattern::STRIPES, spec.width, spec.dir, 1.0)],
             Weave::Gingham => vec![one(pattern::GINGHAM, 0.5, 0, 0.9)],
             Weave::Dots => vec![one(pattern::DOTS, 0.5, 0, 1.0)],
-            Weave::Windowpane => vec![one(pattern::STRIPES, spec.width, pattern::ACROSS_U, 1.0), one(pattern::STRIPES, spec.width, pattern::ACROSS_V, 1.0)],
+            Weave::Windowpane => vec![one(pattern::STRIPES, spec.width, pattern::GRID, 1.0)], // (both sets of lines in one pass: one layer, not two)
             Weave::Tattersall => {
                 colors.push(spec.inks[2]);
                 let mut l = Vec::new();
-                for (c, off) in [(spec.inks[1], 0.0), (spec.inks[2], 0.5)] {
-                    l.push(Layer { code: code(pattern::STRIPES, spec.width, pattern::ACROSS_U), ink: ink(c, 1.0), period: p, offset: [off, 0.0], rot });
-                    l.push(Layer { code: code(pattern::STRIPES, spec.width, pattern::ACROSS_V), ink: ink(c, 1.0), period: p, offset: [0.0, off], rot });
+                for (c, off) in [(spec.inks[1], 0.0), (spec.inks[2], 0.5)] { // (each colour's grid one pass; the second on top, as before)
+                    l.push(Layer { code: code(pattern::STRIPES, spec.width, pattern::GRID), ink: ink(c, 1.0), period: p, offset: [off, off], rot });
                 }
                 l
             }
@@ -539,7 +538,7 @@ mod tests {
         let c = Cloth::from_spec(t.clone());
         assert_eq!(Cloth::from_recipe(&c.recipe()).unwrap().spec, t, "{}", c.recipe());
         let w = Cloth::from_spec(Spec { width: 0.2, ..Spec::new(Weave::Windowpane, &[CREAM, NAVY]) });
-        assert_eq!(w.layers.len(), 2, "a windowpane is two thin crossing lines");
+        assert_eq!(w.layers.len(), 1, "a windowpane is two sets of thin crossing lines, drawn in one pass (pattern::GRID)");
         assert_eq!(Cloth::from_recipe(&w.recipe()).unwrap().spec, w.spec, "{}", w.recipe());
         for k in WEAVES { let c = Cloth::from_spec(Spec::new(k, &[RED, GREEN])); assert_eq!(Cloth::from_recipe(&c.recipe()).unwrap().spec, c.spec, "{}", c.recipe()); }
         assert_eq!(Cloth::from_recipe("gingham cream red scale=99").unwrap().spec.scale, SCALE_MAX, "scales are held to the dial");

@@ -33,10 +33,11 @@ fn shade(color: [f32; 4], alt: u32, uv: [f32; 2], pat: u32, px: [f32; 2], clip: 
     let fr = |x: f32| x - x.floor();
     let (k, mean) = match id {
         pattern::STRIPES => {
+            if dir == pattern::GRID { (band(uv[0], w, px[0]).max(band(uv[1], w, px[1])), 1.0 - (1.0 - w) * (1.0 - w)) } else {
             let k = if dir == pattern::ACROSS_V { band(uv[1], w, px[1]) }
                 else if dir == pattern::TWILL { band(uv[0] + uv[1], w, px[0] + px[1]) }
                 else { band(uv[0], w, px[0]) };
-            (k, w)
+            (k, w) }
         }
         pattern::GINGHAM => (0.5 * (band(uv[0], 0.5, px[0]) + band(uv[1], 0.5, px[1])), 0.5),
         pattern::DOTS => {

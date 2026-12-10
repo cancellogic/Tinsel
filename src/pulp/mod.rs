@@ -91,12 +91,13 @@ pub static KNOBS: &[Knob] = &[
     Knob { name: "tour_minutes", scale: Scale::Span { lo: 1.0, hi: 120.0 }, home: Val::Ratio(crate::tour::TOUR_MINUTES), spot: Spot::Hidden, note: "1-120: minutes in each yard on the tour before the sky passage" },
     Knob { name: "great_bear", scale: Scale::Pick(&["off", "on"]), home: Val::Pick(0), spot: Spot::GreatBear, note: "off | on   key '  (on: the main screen is the northern sky, the Great Bear overhead; safer for most work elves)" },
     Knob { name: "bulb", scale: Scale::Pick(&["dim", "bright"]), home: Val::Pick(0), spot: Spot::Bulb, note: "dim | bright   key =  (bright: for a projector or the outdoors, colours to full: the sky darker, the land in deeper shadow, the actors lit, the snow white; it stays bright until you dim it)" },
+    Knob { name: "edges", scale: Scale::Pick(&["smooth", "sawtooth"]), home: Val::Pick(0), spot: Spot::Hidden, note: "smooth | sawtooth   (smooth: antialiased edges, 4x MSAA where the graphics can; sawtooth: one sample a pixel, a good deal cheaper on a Raspberry Pi, and a projector a touch out of focus softens it for free)" },
     Knob { name: "temperature", scale: Scale::Pick(&["polar", "normal", "warm"]), home: Val::Pick(0), spot: Spot::Climate, note: "polar | normal | warm   key [  (polar: frost on the trees; warm: fewer, shorter shivers and a kinder light; the rules for lost clothes stay)" },
 ];
 
 /// Names for the table's rows, so call sites read `s.pick(K::FrameCap)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum K { FrameCap, Plaque, PlaqueSize, FrameGuard, Strings, Look, LookStrength, Zoom, Pan, Variety, Crowd, Skill, ShareScreens, LookUp, Yard, TourMinutes, GreatBear, Bulb, Temperature }
+pub enum K { FrameCap, Plaque, PlaqueSize, FrameGuard, Strings, Look, LookStrength, Zoom, Pan, Variety, Crowd, Skill, ShareScreens, LookUp, Yard, TourMinutes, GreatBear, Bulb, Edges, Temperature }
 
 /// What a keypress did, so the screen can flash the right way.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -260,6 +261,8 @@ impl Settings {
     pub fn great_bear(&self) -> bool { self.pick(K::GreatBear) == 1 }
     /// The bulb: bright (for projection: colours to full) or dim (a screen saver, the house limits).
     pub fn bright(&self) -> bool { self.pick(K::Bulb) == 1 }
+    /// Smooth edges (antialiased) or sawtooth (one sample a pixel).
+    pub fn smooth(&self) -> bool { self.pick(K::Edges) == 0 }
 
     /// Whether the camera may look up at a spectacular aurora (PULP's ]).
     pub fn look_up(&self) -> bool { self.pick(K::LookUp) == 1 }
@@ -363,7 +366,7 @@ mod tests {
 
     #[test]
     fn k_names_match_table_rows() {
-        let named = [(K::FrameCap, "frame_cap"), (K::Plaque, "plaque"), (K::PlaqueSize, "plaque_size"), (K::FrameGuard, "frame_guard"), (K::Strings, "strings"), (K::Look, "look"), (K::LookStrength, "look_strength"), (K::Zoom, "zoom"), (K::Pan, "pan"), (K::Variety, "variety"), (K::Crowd, "crowd"), (K::Skill, "skill"), (K::ShareScreens, "multi_monitor_budget"), (K::LookUp, "look_up"), (K::Yard, "yard"), (K::TourMinutes, "tour_minutes"), (K::GreatBear, "great_bear"), (K::Bulb, "bulb"), (K::Temperature, "temperature")];
+        let named = [(K::FrameCap, "frame_cap"), (K::Plaque, "plaque"), (K::PlaqueSize, "plaque_size"), (K::FrameGuard, "frame_guard"), (K::Strings, "strings"), (K::Look, "look"), (K::LookStrength, "look_strength"), (K::Zoom, "zoom"), (K::Pan, "pan"), (K::Variety, "variety"), (K::Crowd, "crowd"), (K::Skill, "skill"), (K::ShareScreens, "multi_monitor_budget"), (K::LookUp, "look_up"), (K::Yard, "yard"), (K::TourMinutes, "tour_minutes"), (K::GreatBear, "great_bear"), (K::Bulb, "bulb"), (K::Edges, "edges"), (K::Temperature, "temperature")];
         assert_eq!(named.len(), KNOBS.len());
         for (k, n) in named { assert_eq!(KNOBS[k as usize].name, n); }
     }

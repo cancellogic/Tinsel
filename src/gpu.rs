@@ -12,6 +12,12 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 const MSAA: u32 = 4;      // samples per pixel, where the adapter allows: small puppets and thin strings would crawl without it
+// roadmap: the shader's noise comes from a table (Dustan, 12-10: the Pi 5's
+// pace log, metallic snow at a cap of 30: hashing the noise, 14 pcg lattice
+// values a pixel, each three 32-bit multiplies, gave 21 uneven fps; the table,
+// 27). draw::noise_table holds the pcg lattice, 8-bit, NOISE_N square, repeating;
+// uploaded once as an R8 texture, sampled with linear filtering and repeat.
+const NOISE_N: u32 = crate::draw::NOISE_N as u32;
 const REST_MIN: f32 = 1.0; // seconds a screen rests after its display stops taking frames...
 /// How long a covered (occluded) window rests before looking again (s): short, as it can be uncovered any moment.
 const HIDDEN_REST: f32 = 0.25;
@@ -82,21 +88,17 @@ struct VsOut {
 struct Look { mode: f32, time: f32, aspect: f32, strength: f32, bright: f32, p0: f32, p1: f32, p2: f32 };
 @group(0) @binding(0) var<uniform> look: Look;
 
-fn pcg(v: u32) -> u32 {
-    let s = v * 747796405u + 2891336453u;
-    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
-    return (w >> 22u) ^ w;
-}
-fn lattice(x: i32, y: i32) -> f32 { return f32(pcg(bitcast<u32>(x) + bitcast<u32>(y) * 0x9E3779B9u)) / 4294967295.0; }
+// the noise table (draw::NOISE, uploaded once): lattice reads a texel; vnoise is
+// ONE filtered read, placed at the cell plus the smoothstep of its fraction, so
+// the hardware's linear blend gives the eased curve (draw::vnoise, in step)
+@group(0) @binding(1) var noise_tex: texture_2d<f32>;
+@group(0) @binding(2) var noise_samp: sampler;
+fn lattice(x: i32, y: i32) -> f32 { return textureLoad(noise_tex, vec2<i32>(x & 255, y & 255), 0).r; }
 fn vnoise(p: vec2<f32>) -> f32 {
     let i = floor(p);
     let f = p - i;
     let s = f * f * (3.0 - 2.0 * f);
-    let ix = i32(i.x);
-    let iy = i32(i.y);
-    let top = mix(lattice(ix, iy), lattice(ix + 1, iy), s.x);
-    let bot = mix(lattice(ix, iy + 1), lattice(ix + 1, iy + 1), s.x);
-    return mix(top, bot, s.y);
+    return textureSampleLevel(noise_tex, noise_samp, (i + s + vec2<f32>(0.5, 0.5)) / 256.0, 0.0).r;
 }
 fn cap_to(o: vec3<f32>, m: f32) -> vec3<f32> {
     let top = max(o.x, max(o.y, o.z));
@@ -328,6 +330,7 @@ fn paint(in: VsOut) -> vec4<f32> {
         case 1u: {
             if (dir == 1u) { k = band(in.uv.y, w, px.y); }
             else if (dir == 2u) { k = band(in.uv.x + in.uv.y, w, px.x + px.y); }
+            else if (dir == 3u) { k = max(band(in.uv.x, w, px.x), band(in.uv.y, w, px.y)); mean = 1.0 - (1.0 - w) * (1.0 - w); } // draw::pattern::GRID
             else { k = band(in.uv.x, w, px.x); }
         }
         case 2u: { k = 0.5 * (band(in.uv.x, 0.5, px.x) + band(in.uv.y, 0.5, px.y)); mean = 0.5; }
@@ -393,8 +396,73 @@ pub struct Gpu {
     look_group: wgpu::BindGroup,
     /// The look to draw the next frame in: [mode (draw::look), clock (s), aspect, strength].
     pub look: [f32; 8],
-    samples: u32,                     // MSAA, or 1 where the adapter can't
+    samples: u32,                     // samples a pixel now: 1 (sawtooth), or MSAA where the adapter can and edges are smooth
+    can: u32,                         // the most this adapter offers (MSAA or 1)
+    layout: wgpu::PipelineLayout,     // kept to rebuild the pipelines when the edges setting changes (set_smooth)
+    shader: wgpu::ShaderModule,
     msaa: Option<wgpu::TextureView>, // the multisampled target, resolved into the frame (None at 1 sample)
+}
+
+// pos, color, alt, uv, pattern, fx: offsets 0, 8, 24, 28, 36, 40 (44 bytes; a test holds GpuVertex to it)
+const ATTRS: [wgpu::VertexAttribute; 6] =
+    wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4, 2 => Uint32, 3 => Float32x2, 4 => Uint32, 5 => Uint32];
+
+/// The two pipelines (the ordinary blend; the aurora's lighten) for this many samples a pixel.
+fn pipelines(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, format: wgpu::TextureFormat, samples: u32) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &ATTRS,
+            })],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+        multiview_mask: None,
+        cache: None,
+    });
+
+    // the aurora's pipeline: the same, but the lighten blend (draw::mark_lighten)
+    let max = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max };
+    let lighten = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("lighten"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<GpuVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &ATTRS })],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_lighten"),
+            targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState { color: max, alpha: max }), write_mask: wgpu::ColorWrites::ALL })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+        multiview_mask: None,
+        cache: None,
+    });
+    (pipeline, lighten)
 }
 
 /// The multisampled colour target for a surface this size (None without multisampling).
@@ -449,7 +517,8 @@ impl Gpu {
         let format = caps.formats.iter().copied().find(|f| f.is_srgb()).or_else(|| caps.formats.first().copied())?;
         let alpha_mode = caps.alpha_modes.first().copied()?;
         // (wgpu 30, as 25: Adapter::get_texture_format_features, TextureFormatFeatureFlags::sample_count_supported)
-        let samples = if adapter.get_texture_format_features(format).flags.sample_count_supported(MSAA) { MSAA } else { 1 };
+        let can = if adapter.get_texture_format_features(format).flags.sample_count_supported(MSAA) { MSAA } else { 1 };
+        let samples = can; // (smooth until the naughty list says otherwise: set_smooth)
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -472,6 +541,22 @@ impl Gpu {
             label: Some("shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
+        let table: &[u8] = crate::draw::noise_table();
+        let noise_tex = device.create_texture_with_data(&queue, &wgpu::TextureDescriptor {
+            label: Some("noise"),
+            size: wgpu::Extent3d { width: NOISE_N, height: NOISE_N, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }, wgpu::util::TextureDataOrder::LayerMajor, table);
+        let noise_view = noise_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let noise_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("noise"),
+            address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         // the look: one small uniform for the fragment shader, rewritten each frame
         let look_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("look"),
@@ -486,74 +571,31 @@ impl Gpu {
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                 count: None,
+            }, wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                count: None,
+            }, wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
             }],
         });
         let look_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("look group"),
             layout: &look_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: look_buf.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: look_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&noise_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&noise_samp) }],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("layout"),
             bind_group_layouts: &[Some(&look_layout)],
             immediate_size: 0,
         });
-        // pos, color, alt, uv, pattern, fx: offsets 0, 8, 24, 28, 36, 40 (44 bytes; a test holds GpuVertex to it)
-        const ATTRS: [wgpu::VertexAttribute; 6] =
-            wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4, 2 => Uint32, 3 => Float32x2, 4 => Uint32, 5 => Uint32];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<GpuVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &ATTRS,
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // the aurora's pipeline: the same, but the lighten blend (draw::mark_lighten)
-        let max = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max };
-        let lighten = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("lighten"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<GpuVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &ATTRS })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_lighten"),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState { color: max, alpha: max }), write_mask: wgpu::ColorWrites::ALL })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
-            multiview_mask: None,
-            cache: None,
-        });
+        let (pipeline, lighten) = pipelines(&device, &layout, &shader, format, samples);
 
         // Neither callback may panic. (wgpu 27 on: the error callback is an Arc, Send + Sync: it only sets a flag.)
         let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -584,7 +626,7 @@ impl Gpu {
                 None => (d, DRILL_EVERY, 0),
             })
         } else { None };
-        Some(Self { lost, adapter_kind, adapter_line, rest: 0.0, rest_until: None, instance, window: window.clone(), surface, drill, device, queue, config, pipeline, lighten, look_buf, look_group, look: [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], samples, msaa })
+        Some(Self { lost, adapter_kind, adapter_line, rest: 0.0, rest_until: None, instance, window: window.clone(), surface, drill, device, queue, config, pipeline, lighten, look_buf, look_group, look: [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], samples, can, layout, shader, msaa })
     }
 
     /// Where a first run starts on the safety net's ladder, for this machine's graphics.
@@ -605,6 +647,16 @@ impl Gpu {
             self.surface.configure(&self.device, &self.config);
             self.msaa = msaa_target(&self.device, &self.config, self.samples);
         }
+    }
+
+    /// Smooth edges (MSAA, where the adapter can) or sawtooth (one sample a pixel: cheaper on a Pi, 12-10);
+    /// rebuilds the pipelines and the target only when that changes.
+    pub fn set_smooth(&mut self, smooth: bool) {
+        let samples = if smooth { self.can } else { 1 };
+        if samples == self.samples { return; }
+        self.samples = samples;
+        (self.pipeline, self.lighten) = pipelines(&self.device, &self.layout, &self.shader, self.config.format, samples);
+        self.msaa = msaa_target(&self.device, &self.config, samples);
     }
 
     pub fn aspect(&self) -> f32 { self.config.width as f32 / self.config.height as f32 }

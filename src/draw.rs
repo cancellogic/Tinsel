@@ -35,6 +35,7 @@ pub mod pattern {
     pub const ACROSS_U: u32 = 0; // stripe directions
     pub const ACROSS_V: u32 = 1;
     pub const TWILL: u32 = 2;
+    pub const GRID: u32 = 3;     // across u AND v in one pass: a windowpane's two sets of lines at once (Dustan's Pi, 12-10: each pass a layer over the whole part)
 
     /// The shader's pattern code: id, a width share (0..1; 0 means a half), a direction.
     pub fn code(id: u32, width: f32, dir: u32) -> u32 {
@@ -242,7 +243,23 @@ fn pcg(v: u32) -> u32 {
     let w = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277803737);
     (w >> 22) ^ w
 }
-fn lattice(x: i32, y: i32) -> f32 { pcg((x as u32).wrapping_add((y as u32).wrapping_mul(0x9E37_79B9))) as f32 / 4294967295.0 }
+// roadmap: the noise table (gpu.rs uploads it; Dustan's Pi, 12-10: a texel read
+// is far cheaper there than three 32-bit multiplies a value). The pcg lattice,
+// 8-bit, NOISE_N square, repeating (x & 255): lattice reads it as the shader's
+// textureLoad does; vnoise blends four of it by the smoothstep of the
+// fraction, as the shader's one filtered read at i + s + 0.5 does (the
+// hardware's blend weights are coarser: the mirror is near, not exact).
+pub const NOISE_N: usize = 256;
+pub fn noise_table() -> &'static [u8] {
+    static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| (0..NOISE_N * NOISE_N).map(|k| {
+        let (x, y) = ((k % NOISE_N) as u32, (k / NOISE_N) as u32);
+        (pcg(x.wrapping_add(y.wrapping_mul(0x9E37_79B9))) as f32 / 4294967295.0 * 255.0).round() as u8
+    }).collect())
+}
+pub(crate) fn lattice(x: i32, y: i32) -> f32 {
+    noise_table()[(y & 255) as usize * NOISE_N + (x & 255) as usize] as f32 / 255.0
+}
 pub(crate) fn vnoise(x: f32, y: f32) -> f32 {
     let (ix, iy) = (x.floor(), y.floor());
     let (fx, fy) = (x - ix, y - iy);

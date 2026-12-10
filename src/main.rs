@@ -50,6 +50,8 @@ mod sim;     // Rng and Vec2
 mod strings; // the marionette strings: faint, aurora-shimmered; elves, animals and the aurora's own
 mod swatch;  // the designer's swatch book: fabrics kept to put on any elf (a file beside the cast)
 mod awake;   // a hand-launched screen idle keeps the display on for a while (a Mac, Linux)
+mod beat;    // the beat keeper: a steady slower rate when the cap can't be kept
+mod pace;    // TINSEL_PACE: how evenly frames reach the screen (pace_log.txt)
 mod tattle;  // /s: the screens log, %APPDATA%\tinsel\screens_log.txt
 mod crashlog; // what went wrong, written down: crash_log.txt beside the settings
 mod tour;     // Pip2's tour of the yards: ten minutes in each, then up through the turning sky
@@ -240,6 +242,8 @@ struct App {
     extra: Vec<Screen>,         // /s: every monitor beyond the first
     extra_work: f32,            // the extra screens' CPU work since the main screen's last frame
     tattle: Option<tattle::Tattle>, // /s: the screens log
+    pace: Option<pace::Pace>,       // TINSEL_PACE: the main screen's frame pacing
+    beat: beat::Beat,               // the rate in force: the cap, or a steady rung below it (session only)
 }
 
 impl App {
@@ -279,6 +283,8 @@ impl App {
             extra: Vec::new(),
             extra_work: 0.0,
             tattle: None,
+            pace: None,
+            beat: beat::Beat::default(),
         }
     }
 
@@ -462,6 +468,11 @@ impl App {
             let (was_resting, t_present) = (g.rest > 0.0, Instant::now());
             g.look = look_now(&self.live, wall, g.aspect());
             let outcome = g.render(&geo);
+            if outcome.is_ok() {
+                let cap = self.live.frame_cap_now(self.on_battery);
+                if let Some(p) = &mut self.pace { p.presented(self.beat.rate(cap)); }
+                self.beat.presented(cap);
+            }
             if let Some(t) = &mut self.tattle {
                 tattle_present(t, MAIN_TALLY, &outcome, t_present.elapsed().as_secs_f32(), was_resting);
             }
@@ -866,6 +877,7 @@ impl ApplicationHandler for App {
         // elf green yard starts up, not the aurora sky yard"); the other monitors, made later, had it right.
         let seeds = pulp::seeds::Seeds::load(pulp::seeds::default_path(), gpu.first_rung());
         self.live = seeds.settings.clone();
+        gpu.set_smooth(self.live.smooth());
         self.seeds = Some(seeds);
         self.retour(); // the tour (if the yard key's on its last face) sets out
         self.scene = Some(self.main_scene(gpu.aspect()));
@@ -880,6 +892,7 @@ impl ApplicationHandler for App {
             self.last = Instant::now();
             return;
         }
+        self.pace = pace::Pace::from_env(gpu.describe());
         let lit = first_light(&window, &mut gpu);
         if haunt {
             let primary = el.primary_monitor();
@@ -938,6 +951,7 @@ impl ApplicationHandler for App {
                     if let Some(t) = &mut self.tattle { t.setup(tally, format!("meant for: {meant}; no GPU connection")); }
                     continue;
                 };
+                g.set_smooth(self.live.smooth());
                 let lit = first_light(&w, &mut g);
                 if let Some(t) = &mut self.tattle {
                     t.setup(tally, format!("meant for: {meant}"));
@@ -1132,7 +1146,7 @@ impl ApplicationHandler for App {
             self.on_battery = power::on_battery();
             self.power_asked = Instant::now();
         }
-        let fps = if let Mode::Preview(_) | Mode::Peek = self.mode { PREVIEW_FPS } else { self.live.frame_cap_now(self.on_battery) };
+        let fps = if let Mode::Preview(_) | Mode::Peek = self.mode { PREVIEW_FPS } else { self.beat.rate(self.live.frame_cap_now(self.on_battery)) };
         let period = Duration::from_secs_f32(1.0 / fps.max(1) as f32);
         let mut due = self.last + period;
         if Instant::now() >= due {
