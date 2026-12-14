@@ -58,18 +58,38 @@ pub fn red_green_swap(c: [f32; 3]) -> [f32; 3] {
 #[derive(Clone, Copy, Debug)]
 pub struct Layer { pub code: u32, pub ink: [f32; 4], pub period: f32, pub offset: [f32; 2], pub rot: [f32; 2] } // rot: the cloth's turn (cos, sin)
 
+/// A cloth's passes for one draw (Cloth::passes): the one woven pass, or its layers; no allocation either way (Gemini's review, 12-14).
+pub enum Passes<'a> { Woven([Layer; 1]), Layered(&'a [Layer]) }
+impl std::ops::Deref for Passes<'_> {
+    type Target = [Layer];
+    fn deref(&self) -> &[Layer] { match self { Passes::Woven(a) => a, Passes::Layered(s) => s } }
+}
+impl<'b> IntoIterator for &'b Passes<'_> {
+    type Item = &'b Layer;
+    type IntoIter = std::slice::Iter<'b, Layer>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+
 impl Layer {
     // roadmap: the ground and ink a pass is drawn with, through the caller's
     // light `f` (every caller's is affine: the colour times a shade, plus
     // some haze). A layer of its own: f of its ink, clear ground, its alpha
-    // times `fade`. A woven cloth (pattern::CLOTH): the light itself, as h =
-    // f(black) and m = f(white) - h, in the ground (floats), the fade in the
-    // ink's alpha; the shader lights each band (mill::weave).
+    // times `fade`. A woven cloth (pattern::CLOTH): the light itself, as two
+    // colours it lit: black in the ground (h = f(black)), a grey in the ink
+    // (f(grey), at mill::grey_of: the cloth's mean brightness), the fade in
+    // the ink's alpha. Both are colours, so what
+    // lights vertices after drawing (light::apply: the moon, the aurora's
+    // wash; a burn barrel's glow) lights them as it lights any other, and the
+    // shader reads the light back per channel: m = (f(grey) - h) / grey, each
+    // band ink * m + h (mill::weave). (12-14: the first weave kept m as a
+    // number in the ground's alpha; the aurora's wash lit h but not m, and
+    // tartans glowed under it. Grey, not white: the house's 0.61 cap would
+    // clip white.)
     /// (ground, ink) for drawing this pass.
     pub fn inks(&self, f: impl Fn([f32; 3]) -> [f32; 3], fade: f32) -> ([f32; 4], [f32; 4]) {
         if self.code & 31 == pattern::CLOTH {
-            let (h, one) = (f([0.0; 3]), f([1.0; 3]));
-            ([h[0], h[1], h[2], one[0] - h[0]], [1.0, 1.0, 1.0, fade])
+            let (h, g) = (f([0.0; 3]), f([self.ink[0]; 3])); // (a woven pass's ink holds its grey: Cloth::passes)
+            ([h[0], h[1], h[2], 0.0], [g[0], g[1], g[2], fade])
         } else {
             let c = f([self.ink[0], self.ink[1], self.ink[2]]);
             ([c[0], c[1], c[2], 0.0], [c[0], c[1], c[2], self.ink[3] * fade])
@@ -245,10 +265,10 @@ impl Cloth {
     }
 
     /// The passes to draw: one, woven by the mill (pattern::CLOTH), where it can; else the layers as they are.
-    pub fn passes(&self) -> Vec<Layer> {
+    pub fn passes(&self) -> Passes<'_> {
         match crate::mill::row(self.mill_key, &self.layers) {
-            Some(r) => vec![Layer { code: pattern::CLOTH | ((r as u32) << 8), ink: [1.0; 4], period: self.layers[0].period, offset: [0.0; 2], rot: self.layers[0].rot }],
-            None => self.layers.clone(),
+            Some(r) => Passes::Woven([Layer { code: pattern::CLOTH | ((r as u32) << 8), ink: [crate::mill::grey_of(&self.layers); 4], period: self.layers[0].period, offset: [0.0; 2], rot: self.layers[0].rot }]),
+            None => Passes::Layered(&self.layers),
         }
     }
 

@@ -32,7 +32,8 @@ pub mod pattern {
     pub const FX_ICE: u32 = 12;
     pub const FX_IRID: u32 = 13; // (stained glass's old place)
     pub const FX_CANDY: u32 = 14;
-    pub const CLOTH: u32 = 15;   // a cloth's passes woven into one (mill.rs): the row in the width byte; `color` the light (h rgb, m), `alt` alpha the fade
+    pub const CLOTH: u32 = 15;   // a cloth's passes woven into one (mill.rs): the row in the width byte; `color` the caller's light at black, `alt` at the row's grey, and the fade
+    pub const CLOTH_LIT: u32 = 1 << 16; // a woven cloth lit by the scene's light (light::apply marks it; the shader lights each band)
     pub const ACROSS_U: u32 = 0; // stripe directions
     pub const ACROSS_V: u32 = 1;
     pub const TWILL: u32 = 2;
@@ -861,4 +862,21 @@ mod tests {
         assert!(!geo.indices.is_empty() && geo.indices.iter().all(|&i| (i as usize) < geo.vertices.len()));
         assert!(Sieve::new(5).build().is_none(), "an empty path builds nothing");
     }
+}
+
+// roadmap: a frame's geometry is built in buffers kept from frame to frame
+// (Gemini's review, 12-14: a fresh pair of Vecs every frame on every screen,
+// grown from nothing by tens of thousands of vertices each time). A screen
+// takes a pair (cleared, its room kept) and gives it back once rendered;
+// a frame that bails early just leaves the pool a pair short.
+thread_local! { static GEO_POOL: std::cell::RefCell<Vec<VertexBuffers<GpuVertex, u32>>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+/// Empty geometry to build a frame in, with the room a frame before left.
+pub fn take_geo() -> VertexBuffers<GpuVertex, u32> {
+    GEO_POOL.with(|p| p.borrow_mut().pop()).map(|mut g| { g.vertices.clear(); g.indices.clear(); g }).unwrap_or_else(VertexBuffers::new)
+}
+
+/// A frame's geometry back to the pool, once rendered.
+pub fn give_geo(geo: VertexBuffers<GpuVertex, u32>) {
+    GEO_POOL.with(|p| { let mut p = p.borrow_mut(); if p.len() < 8 { p.push(geo); } });
 }

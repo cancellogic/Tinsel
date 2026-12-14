@@ -26,13 +26,9 @@ codegen-units = 1    # one unit: LTO sees everything (about -14% size)
 strip = true         # no symbols in the binary (on Windows they already go to the .pdb)
 panic = "abort"      # nothing catches a panic; dropping the unwinding tables saves a little (tests unwind regardless)
 
-# the graphics stack mostly runs once (setup, shader translation): built for size
-[profile.release.package.wgpu]
-opt-level = "z"
-[profile.release.package.wgpu-core]
-opt-level = "z"
-[profile.release.package.wgpu-hal]
-opt-level = "z"
+# shader translation (naga) and window setup (winit) run once, at start: built for size.
+# (wgpu, wgpu-core and wgpu-hal were here too until 12-14: they record and submit every
+# frame, so they take the profile's opt-level 3. A review by Gemini caught it.)
 [profile.release.package.naga]
 opt-level = "z"
 [profile.release.package.winit]

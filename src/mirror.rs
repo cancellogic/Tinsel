@@ -26,8 +26,13 @@ fn shade(color: [f32; 4], alt: u32, uv: [f32; 2], pat: u32, px: [f32; 2], clip: 
     let id = crate::draw::role::id(pat);
     if id == pattern::FLAT { return color; }
     if id == pattern::CLOTH { // (gpu.rs's cloth, in step)
-        let fade = ((alt >> 24) & 0xFF) as f32 / 255.0;
-        return crate::mill::weave(&crate::mill::read_row(((pat >> 8) & 0xFF) as usize), uv, [px[0].max(1e-5), px[1].max(1e-5)], [color[0], color[1], color[2]], color[3], fade);
+        let g = [0, 1, 2, 3].map(|i| ((alt >> (8 * i)) & 0xFF) as f32 / 255.0); // f(grey), the fade
+        let row = crate::mill::read_row(((pat >> 8) & 0xFF) as usize);
+        let grey = row.first().map_or(0.5, |r| r[1]).max(1e-3);
+        let m = [0, 1, 2].map(|c| (g[c] - color[c]) / grey);
+        let lit = (pat & pattern::CLOTH_LIT != 0).then(crate::light::frame);
+        let f = lit.as_ref().map(|(l, aspect)| move |c: [f32; 3]| crate::light::lit(c, clip[0] * aspect, clip[1], l, *aspect, 0.61));
+        return crate::mill::weave(&row, uv, [px[0].max(1e-5), px[1].max(1e-5)], [color[0], color[1], color[2]], m, g[3], f.as_ref().map(|f| f as &dyn Fn([f32; 3]) -> [f32; 3]));
     }
     let px = [px[0].max(1e-5), px[1].max(1e-5)];
     let mut w = ((pat >> 8) & 0xFF) as f32 / 255.0;

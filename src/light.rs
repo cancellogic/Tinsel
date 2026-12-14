@@ -44,7 +44,7 @@ const WARM_LIFT: [f32; 3] = [0.025, 0.012, 0.0]; // + each channel
 // turned toward the stretch's hue (keeping its own lightness, so a slope goes
 // pink or green rather than just brighter) and some of the hue added on top.
 // Capped.
-fn lit(c: [f32; 3], x: f32, y: f32, light: &Light, aspect: f32, cap: f32) -> [f32; 3] {
+pub(crate) fn lit(c: [f32; 3], x: f32, y: f32, light: &Light, aspect: f32, cap: f32) -> [f32; 3] {
     let pale = ((c[0] + c[1] + c[2]) / 3.0 / 0.45).clamp(0.15, 1.0);
     let near_moon = 1.0 - 0.5 * ((x - light.moon_x).abs() / (2.0 * aspect)).min(1.0);
     let m = light.moon * near_moon;
@@ -71,11 +71,48 @@ fn lit(c: [f32; 3], x: f32, y: f32, light: &Light, aspect: f32, cap: f32) -> [f3
     [out[0].clamp(0.0, cap), out[1].clamp(0.0, cap), out[2].clamp(0.0, cap)]
 }
 
+// roadmap: the light a woven cloth is lit by in the shader (12-14). A woven
+// cloth's bands are composited in the shader, each lit there by this same
+// `lit`, at the fragment's own place: so `apply` leaves a woven vertex's
+// colours alone and marks it (pattern::CLOTH_LIT), and keeps the light it
+// used as the frame's (per thread: the screen's draw and render are one
+// thread's, as are a test's draw and mirror). The GPU takes it as a uniform
+// (pack: head moon, moon_x, warm, stretches; then each stretch's x, half,
+// and colour), the mirror as it is. At most AURORA_MAX stretches go up, the
+// strongest; the CPU's own lighting uses all.
+pub const AURORA_MAX: usize = 32;
+pub const PACK: usize = 1 + 2 * AURORA_MAX;
+thread_local! { static FRAME: std::cell::RefCell<(Light, f32)> = std::cell::RefCell::new((Light::default(), 1.0)); }
+
+/// The light woven cloth was last lit by on this thread, and its aspect (the mirror's).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn frame() -> (Light, f32) { FRAME.with(|f| f.borrow().clone()) }
+
+/// The frame's light packed for the shader (gpu.rs `SkyLight`).
+pub fn frame_pack() -> [[f32; 4]; PACK] {
+    FRAME.with(|f| {
+        let (l, _) = &*f.borrow();
+        let mut out = [[0.0f32; 4]; PACK];
+        out[0] = [l.moon, l.moon_x, l.warm, l.aurora.len().min(AURORA_MAX) as f32];
+        for (i, (x, half, col)) in l.aurora.iter().take(AURORA_MAX).enumerate() {
+            out[1 + 2 * i] = [*x, *half, 0.0, 0.0];
+            out[2 + 2 * i] = [col[0], col[1], col[2], 0.0];
+        }
+        out
+    })
+}
+
 // roadmap: per lit vertex (not the flames in `skip`), its colour lit at its
-// screen place; patterned cloth's second ink (in `alt`, rgba8) lit the same.
+// screen place; patterned cloth's second ink (in `alt`, rgba8) lit the same;
+// a woven cloth's vertex marked instead (its bands are lit in the shader).
 pub fn apply(geo: &mut VertexBuffers<GpuVertex, u32>, from: usize, light: &Light, aspect: f32, skip: &[std::ops::Range<usize>]) {
+    let mut strongest = light.clone();
+    strongest.aurora.sort_by(|a, b| b.2[0].max(b.2[1]).max(b.2[2]).total_cmp(&a.2[0].max(a.2[1]).max(a.2[2])));
+    strongest.aurora.truncate(AURORA_MAX);
+    FRAME.with(|f| *f.borrow_mut() = (strongest, aspect));
     for (k, v) in geo.vertices.iter_mut().enumerate().skip(from) {
         if skip.iter().any(|r| r.contains(&k)) { continue; }
+        if crate::draw::role::id(v.pattern) == crate::draw::pattern::CLOTH { v.pattern |= crate::draw::pattern::CLOTH_LIT; continue; }
         let (x, y) = (v.pos[0] * aspect, v.pos[1]);
         let cap = crate::draw::face::cap(v.pattern >> 24).max(CAP); // a gleam may reach the shine's 0.85
         let o = lit([v.color[0], v.color[1], v.color[2]], x, y, light, aspect, cap);
@@ -90,6 +127,24 @@ pub fn apply(geo: &mut VertexBuffers<GpuVertex, u32>, from: usize, light: &Light
 
 #[cfg(test)]
 mod tests {
+    // roadmap: gpu.rs's lit_scene is this file's lit, written out again in
+    // WGSL with its constants as numbers: each constant must appear there.
+    #[test]
+    fn the_shaders_light_is_this_light() {
+        let src = crate::gpu::SHADER;
+        let has = |what: &str, text: String| assert!(src.contains(&text), "lit_scene lacks {what} ({text})");
+        has("MOONLESS and MOON_LIFT", format!("{MOONLESS} + {MOON_LIFT} * m"));
+        has("MOON_BLUE", format!("vec3<f32>({:.2}, {:.2}, {:.2})", MOON_BLUE[0], MOON_BLUE[1], MOON_BLUE[2]));
+        has("WARM_MOON_KEEP", format!("(1.0 - {WARM_MOON_KEEP})"));
+        has("AURORA_TINT and _MAX", format!("min({AURORA_TINT} * w, {AURORA_TINT_MAX})"));
+        has("AURORA_ADD", format!("hue * {AURORA_ADD} * w * 0.25"));
+        has("WARM_TURN", format!("vec3<f32>({:.2}, {:.2}, {:.2})", WARM_TURN[0], WARM_TURN[1], WARM_TURN[2]));
+        has("WARM_LIFT", format!("vec3<f32>({}, {}, {:.1})", WARM_LIFT[0], WARM_LIFT[1], WARM_LIFT[2]));
+        has("CAP", format!("vec3<f32>({CAP})"));
+        has("AURORA_MAX", format!("array<vec4<f32>, {}>", 2 * AURORA_MAX));
+        has("AURORA_MAX", format!("min(u32(l.w), {AURORA_MAX}u)"));
+    }
+
     use super::*;
 
     #[test]

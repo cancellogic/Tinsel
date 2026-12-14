@@ -259,6 +259,7 @@ pub fn glow(geo: &mut VertexBuffers<GpuVertex, u32>, from: usize, fires: &[(Vec2
     if fires.is_empty() { return; }
     for (k, v) in geo.vertices.iter_mut().enumerate().skip(from) {
         if skip.iter().any(|r| r.contains(&k)) { continue; } // the flames are the light, not lit
+        if crate::draw::role::id(v.pattern) == crate::draw::pattern::CLOTH { continue; } // (as a layer's inks ride on top, unwarmed: woven cloth likewise)
         let p = Vec2::new(v.pos[0] * aspect, v.pos[1]);
         let mut warm = 0.0;
         for &(f, reach, strength) in fires {

@@ -419,6 +419,7 @@ impl App {
         let picking = self.keybox.as_ref().is_some_and(|k| k.picking);
         let real_dt = if picking { 0.0 } else { real_dt };
         if self.gpu.as_ref().is_some_and(|g| g.resting()) {
+            self.beat.pause();
             return; // its display is asleep: nothing to draw, and nothing to wait on
         }
         let mut work = None;
@@ -431,7 +432,7 @@ impl App {
             let work_start = Instant::now();
             let now = step_scene(scene.as_mut(), &mut self.now, real_dt);
             let aspect = g.aspect();
-            let mut geo: VertexBuffers<GpuVertex, u32> = VertexBuffers::new();
+            let mut geo = draw::take_geo();
             let wall = self.start.elapsed().as_secs_f32();
             // the sign: planted in the world like a tree, by the scene, which draws it in depth with all else
             self.plaque.tick(self.plaque_path.as_deref(), self.live.plaque(), wall);
@@ -470,10 +471,13 @@ impl App {
             let (was_resting, t_present) = (g.rest > 0.0, Instant::now());
             g.look = look_now(&self.live, wall, g.aspect());
             let outcome = g.render(&geo);
-            if outcome.is_ok() {
+            draw::give_geo(geo);
+            if outcome.is_ok() && !was_resting && !picking {
                 let cap = self.live.frame_cap_now(self.on_battery);
                 if let Some(p) = &mut self.pace { p.presented(self.beat.rate(cap)); }
                 self.beat.presented(cap);
+            } else {
+                self.beat.pause(); // (a refused frame, a screen waking, the picker: not the pace)
             }
             if let Some(t) = &mut self.tattle {
                 tattle_present(t, MAIN_TALLY, &outcome, t_present.elapsed().as_secs_f32(), was_resting);
@@ -500,12 +504,13 @@ impl App {
         if sc.gpu.resting() { return; }
         let t0 = Instant::now();
         let now = step_scene(sc.scene.as_mut(), &mut sc.now, real_dt);
-        let mut geo: VertexBuffers<GpuVertex, u32> = VertexBuffers::new();
+        let mut geo = draw::take_geo();
         sc.scene.draw(now, sc.gpu.aspect(), &mut geo);
         let work = t0.elapsed().as_secs_f32();
         let (was_resting, t_present) = (sc.gpu.rest > 0.0, Instant::now());
         sc.gpu.look = look_now(&self.live, self.start.elapsed().as_secs_f32(), sc.gpu.aspect());
         let outcome = sc.gpu.render(&geo);
+        draw::give_geo(geo);
         let took = t_present.elapsed().as_secs_f32();
         let tally = sc.tally;
         self.extra_work += work;
@@ -949,7 +954,8 @@ impl ApplicationHandler for App {
                 };
                 let w = Arc::new(w);
                 w.set_cursor_visible(false);
-                let Some(mut g) = pollster::block_on(Gpu::new(w.clone())) else {
+                let shared = match &self.gpu { Some(main) => pollster::block_on(main.new_sharing(w.clone())), None => pollster::block_on(Gpu::new(w.clone())) }; // (one device for every screen it can reach)
+                let Some(mut g) = shared else {
                     if let Some(t) = &mut self.tattle { t.setup(tally, format!("meant for: {meant}; no GPU connection")); }
                     continue;
                 };
@@ -1010,11 +1016,13 @@ impl ApplicationHandler for App {
                     }
                     let real_dt = self.last.elapsed().as_secs_f32();
                     self.last = Instant::now();
+                    mill::tick(); // (the preview's frames too: rows not wanted may be handed on)
                     if let (Some(g), Some(scene)) = (&mut self.gpu, &mut self.scene) {
                         let now = step_scene(scene.as_mut(), &mut self.now, real_dt);
-                        let mut geo: VertexBuffers<GpuVertex, u32> = VertexBuffers::new();
+                        let mut geo = draw::take_geo();
                         scene.draw(now, g.aspect(), &mut geo);
                         let _ = g.render(&geo); // a refused frame is simply skipped
+                        draw::give_geo(geo);
                     }
                 }
                 _ => {}
@@ -1248,7 +1256,7 @@ fn main() {
     #[cfg(not(target_os = "linux"))]
     let event_loop = EventLoop::new();
     let Ok(event_loop) = event_loop else { crashlog::note("no event loop: the windowing system wasn't there (no display?)"); return };
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::new(mode);
     let _ = event_loop.run_app(&mut app);
 }

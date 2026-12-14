@@ -23,6 +23,14 @@ use std::sync::{Mutex, OnceLock};
 pub const ROWS: usize = 256;  // (the row rides in the pattern's width byte)
 pub const BANDS: usize = 10;  // passes a row holds (a Royal tartan: eight bands and a twill)
 pub const ROW_VEC4: usize = 1 + 2 * BANDS; // the header [bands, 0, 0, 0], then two vec4 a band
+pub const CAP: f32 = 0.61;    // the house's cap on a lit colour (light.rs, barrel's glow): each band's lit ink kept under it, as theirs were
+pub const GREY: (f32, f32) = (0.15, 0.55); // the light's second sample (fabric::Layer::inks): a cloth's own mean brightness, kept in here (under the house's 0.61 cap)
+
+/// Where a cloth's light is sampled a second time: its bands' mean brightness (light::lit's aurora takes pale colours more than dark, so the light is read back best near the inks it lights).
+pub fn grey_of(layers: &[Layer]) -> f32 {
+    let n = layers.len().max(1) as f32;
+    (layers.iter().map(|l| (l.ink[0] + l.ink[1] + l.ink[2]) / 3.0).sum::<f32>() / n).clamp(GREY.0, GREY.1)
+}
 
 struct Mill { table: Vec<[f32; 4]>, keys: Vec<u64>, asked: Vec<u64>, map: HashMap<u64, usize>, tick: u64, version: u64 }
 
@@ -66,7 +74,7 @@ impl Mill {
         m.map.insert(key, r);
         m.asked[r] = tick;
         let at = r * ROW_VEC4;
-        m.table[at] = [layers.len() as f32, 0.0, 0.0, 0.0];
+        m.table[at] = [layers.len() as f32, grey_of(layers), 0.0, 0.0];
         let p0 = layers[0].period;
         for (i, l) in layers.iter().enumerate() {
             let mut w = ((l.code >> 8) & 255) as f32 / 255.0; // (the width byte, as the layer's own pass would read it)
@@ -104,7 +112,7 @@ pub fn rows_in_use() -> usize { mill().lock().map(|m| m.keys.len()).unwrap_or(0)
 // passes would be (premultiplied: acc = acc(1 - a) + c a; keep = keep(1 - a)).
 // Returns the colour and alpha one pass lays down to match them all.
 #[cfg_attr(not(test), allow(dead_code))] // (the mirror's, and the tests')
-pub fn weave(row: &[[f32; 4]], uv: [f32; 2], px: [f32; 2], h: [f32; 3], m: f32, fade: f32) -> [f32; 4] {
+pub fn weave(row: &[[f32; 4]], uv: [f32; 2], px: [f32; 2], h: [f32; 3], m: [f32; 3], fade: f32, light: Option<&dyn Fn([f32; 3]) -> [f32; 3]>) -> [f32; 4] {
     let band = |x: f32, w: f32, px: f32| { let d = (x - x.floor() - 0.5).abs(); 1.0 - crate::draw::smoothstep(0.5 * w - px, 0.5 * w + px, d) };
     let n = (row.first().map_or(0.0, |r| r[0]) as usize).min(BANDS);
     let (mut acc, mut keep) = ([0.0f32; 3], 1.0f32);
@@ -123,7 +131,9 @@ pub fn weave(row: &[[f32; 4]], uv: [f32; 2], px: [f32; 2], h: [f32; 3], m: f32, 
         };
         let fine = crate::draw::smoothstep(0.25, 0.6, px.max(py));
         let a = ink[3] * fade * (k + (mean - k) * fine);
-        for c in 0..3 { acc[c] = acc[c] * (1.0 - a) + (ink[c] * m + h[c]) * a; }
+        let mut col = [0, 1, 2].map(|c| (ink[c] * m[c] + h[c]).clamp(0.0, CAP));
+        if let Some(lit) = light { col = lit(col); } // the scene's light (light::lit), as each layer's ink was lit
+        for c in 0..3 { acc[c] = acc[c] * (1.0 - a) + col[c] * a; }
         keep *= 1.0 - a;
     }
     let a = 1.0 - keep;
@@ -138,8 +148,14 @@ mod tests {
     // roadmap: woven against layered, through the mirror: a part (a square,
     // turned a little) in the base colour, then its cloth both ways, each a
     // Royal, a tattersall and a windowpane at a turn, under a light with a
-    // shade and some haze; the two pictures alike within a hair (the layered
-    // passes' inks travel as bytes, the woven bands' as floats).
+    // shade and some haze; then each picture lit after drawing as the scenes
+    // light theirs (light::apply: none, the moon, a pink and a green aurora
+    // with a fire's warmth; a burn barrel's glow), the woven lit band by band
+    // in the weave (the shader's lit_scene; the mirror's light::lit); the two
+    // pictures alike within a hair (the layered passes' inks travel as
+    // bytes; a layer is lit at its vertices, the weave at its pixels). 12-14:
+    // the aurora's wash once lit only the woven's h, and its tartans glowed:
+    // this is the test that would have caught it.
     #[test]
     fn a_woven_cloth_looks_as_its_layers_did() {
         use crate::fabric::{Cloth, Spec, Weave, Sett};
@@ -150,24 +166,38 @@ mod tests {
                           Spec { turn: 30.0, ..Spec::new(Weave::Tattersall, &[crate::fabric::CREAM, crate::fabric::RED, crate::fabric::GREEN]) },
                           Spec { turn: 45.0, ..Spec::new(Weave::Windowpane, &[crate::fabric::NAVY, crate::fabric::GOLD]) }].into_iter().enumerate() {
             let cl = Cloth::from_spec(spec);
-            let ring: Vec<Vec2> = (0..4).map(|k| { let a = 0.3 + k as f32 * std::f32::consts::FRAC_PI_2; Vec2::new(0.8 * a.cos(), 0.8 * a.sin()) }).collect();
-            let draw = |passes: Vec<Layer>| {
+            let ring: Vec<Vec2> = (0..32).map(|k| { let a = 0.3 + k as f32 * std::f32::consts::TAU / 32.0; Vec2::new(0.8 * a.cos(), 0.8 * a.sin()) }).collect(); // (fine enough that lighting a layer by its vertices and the weave by its pixels agree)
+            let lights = [
+                None,
+                Some(crate::sky::Light { moon: 1.0, moon_x: 0.0, aurora: Vec::new(), warm: 0.0 }),
+                Some(crate::sky::Light { moon: 0.3, moon_x: 0.2, aurora: vec![(0.0, 1.0, [0.5, 0.1, 0.35])], warm: 0.0 }),
+                Some(crate::sky::Light { moon: 0.0, moon_x: 0.0, aurora: vec![(0.0, 1.0, [0.08, 0.5, 0.24])], warm: 0.6 }),
+            ];
+            for (li, lit) in lights.iter().enumerate() {
+            let draw = |passes: &[Layer]| {
                 let mut geo: VertexBuffers<crate::draw::GpuVertex, u32> = VertexBuffers::new();
-                crate::puppet::fan_uv(&mut geo, 1.0, &ring, &[[0.0; 2]; 4], { let b = light(cl.base); [b[0], b[1], b[2], 1.0] }, pattern::FLAT);
-                for l in &passes {
+                crate::puppet::fan_uv(&mut geo, 1.0, &ring, &[[0.0; 2]; 32], { let b = light(cl.base); [b[0], b[1], b[2], 1.0] }, pattern::FLAT);
+                for l in passes {
                     let uvs: Vec<[f32; 2]> = ring.iter().map(|q| Cloth::uv(l, q.scale(0.3))).collect();
                     let (g, a) = l.inks(light, 0.9);
                     crate::puppet::fan_uv_g(&mut geo, 1.0, &ring, &uvs, g, a, l.code);
                 }
+                if let Some(light) = lit { crate::light::apply(&mut geo, 0, light, 1.0, &[]); }
+                if li == 3 { crate::barrel::glow(&mut geo, 0, &[(Vec2::new(0.3, -0.2), 1.2, 0.6)], 1.0, &[]); }
                 crate::mirror::raster(&geo, 96, 96, 2, [0.0; 3])
             };
             let woven = cl.passes();
             assert_eq!(woven.len(), 1, "cloth {n} woven into one pass");
-            let (a, b) = (draw(cl.layers.clone()), draw(woven));
+            let (a, b) = (draw(&cl.layers), draw(&woven));
             let worst = a.iter().zip(&b).map(|(p, q)| (0..3).map(|c| (p[c] - q[c]).abs()).fold(0.0, f32::max)).fold(0.0, f32::max);
             let mean = a.iter().zip(&b).map(|(p, q)| (0..3).map(|c| (p[c] - q[c]).abs()).sum::<f32>()).sum::<f32>() / (3 * a.len()) as f32;
-            assert!(worst < 0.02 && mean < 0.002, "cloth {n}: worst {worst:.4}, mean {mean:.5}");
+            // (a layer is lit at its vertices and blended between, the weave at each pixel: near, not exact; the worst
+            // where the light bends fastest, about 0.035, the whole within 0.002)
+            let edge = if li == 3 { 0.07 } else { 0.05 }; // (by the fire, a layer's clear ground took the glow and showed it at band edges; the weave's bands, like the layers' inks, take none)
+            assert!(worst < edge && mean < 0.002, "cloth {n}, light {li}: worst {worst:.4}, mean {mean:.5}");
+            }
         }
+
     }
     fn stripes(n: usize) -> Vec<Layer> {
         (0..n).map(|i| Layer { code: pattern::code(pattern::STRIPES, 0.2, (i % 2) as u32), ink: [0.5, 0.1, 0.1, 0.6], period: 0.1, offset: [0.1 * i as f32, 0.0], rot: [1.0, 0.0] }).collect()

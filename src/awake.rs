@@ -31,9 +31,13 @@ pub fn hold(window: &Arc<Window>, secs: u64) {
     #[cfg(target_os = "macos")]
     {
         let _ = window;
-        let _ = std::process::Command::new("/usr/bin/caffeinate")
+        if let Ok(mut child) = std::process::Command::new("/usr/bin/caffeinate")
             .args(["-d", "-t", &secs.to_string(), "-w", &std::process::id().to_string()])
-            .spawn();
+            .spawn()
+        {
+            // reaped when it ends (after `secs`), or it lingers as a zombie while Tinsel runs on
+            let _ = std::thread::Builder::new().name("caffeinate".into()).spawn(move || { let _ = child.wait(); });
+        }
     }
     #[cfg(target_os = "linux")]
     {

@@ -129,9 +129,13 @@ pub fn write_starter(path: &Path) -> std::io::Result<()> {
 pub fn open_folder(path: &Path) {
     #[cfg(windows)]
     {
-        let mut select = std::ffi::OsString::from("/select,");
+        // raw: explorer reads `/select,"path"` itself; std's quoting of the whole argument (a path with a space,
+        // C:\Users\First Last\...) made it open Documents instead
+        use std::os::windows::process::CommandExt;
+        let mut select = std::ffi::OsString::from("/select,\"");
         select.push(path.as_os_str());
-        let _ = std::process::Command::new("explorer").arg(select).spawn();
+        select.push("\"");
+        let _ = std::process::Command::new("explorer").raw_arg(select).spawn();
     }
     #[cfg(target_os = "macos")]
     { let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(path).spawn(); } // Finder, the file selected

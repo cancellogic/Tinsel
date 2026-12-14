@@ -14,7 +14,10 @@
 // frames. Each try that fails doubles the wait (to RETRY_MAX), so while the
 // machine stays busy the tries grow rare; one that holds for PROVE seconds
 // earns the short rest back. Back at the chosen cap within RETRY_MAX of the
-// load lifting, one rung at a time.
+// load lifting, one rung at a time. A gap over LONG_GAP is a pause, not a
+// slow frame, and frames the main loop didn't pace (resting, refused, the
+// picker) break the chain (pause); at high rates "late" allows JITTER past
+// the beat (60 fps on a 15.6 ms Windows timer).
 
 use std::time::Instant;
 
@@ -25,6 +28,8 @@ pub const LATE_SHARE: f32 = 0.25;
 pub const RETRY: f32 = 3.0;
 pub const RETRY_MAX: f32 = 30.0;
 pub const PROVE: f32 = 10.0;
+pub const LONG_GAP: f32 = 0.5;   // seconds: a gap longer is a pause, not lateness (Gemini's review, 12-14)
+pub const JITTER: f32 = 0.008;   // seconds a frame may run past its beat and still be on time at a high rate (a Windows timer tick is 15.6 ms)
 
 pub struct Beat {
     rung: Option<usize>, // the rung kept to (None: the chosen cap)
@@ -43,12 +48,16 @@ impl Beat {
         match self.rung { Some(r) => RUNGS[r].min(cap), None => cap }
     }
 
+    /// Break the chain of gaps (a display asleep, a refused frame, the picker holding the scene): the next present starts fresh.
+    pub fn pause(&mut self) { self.last = None; }
+
     /// A frame presented now under a chosen cap.
     pub fn presented(&mut self, cap: u32) {
         let now = Instant::now();
         let gap = self.last.map(|l| now.duration_since(l).as_secs_f32());
         self.last = Some(now);
-        if let Some(g) = gap { self.note(g, cap); }
+        // a gap of over LONG_GAP is a pause (a window dragged, the machine asleep), not a slow frame
+        if let Some(g) = gap.filter(|g| *g <= LONG_GAP) { self.note(g, cap); }
     }
 
     /// One gap (seconds) under a chosen cap (the logic, without the clock).
@@ -59,7 +68,8 @@ impl Beat {
         if self.gaps.len() > WINDOW { self.gaps.remove(0); }
         if self.tried && self.since >= PROVE { self.tried = false; self.wait = RETRY; } // the faster rate held: proved
         let window = if self.tried { TRY_WINDOW } else { WINDOW };
-        let late = self.gaps.iter().rev().take(window).filter(|g| **g > 1.25 / rate as f32).count();
+        let late_after = (1.25 / rate as f32).max(1.0 / rate as f32 + JITTER); // (at 60: 24.7 ms, past a timer's jitter, short of a missed refresh's 33)
+        let late = self.gaps.iter().rev().take(window).filter(|g| **g > late_after).count();
         if self.gaps.len() >= window && late as f32 > LATE_SHARE * window as f32 {
             // can't keep this beat: down a rung (if a retry failed, wait longer before the next)
             if let Some(down) = RUNGS.iter().position(|r| *r < rate) {
@@ -89,6 +99,22 @@ mod tests {
         let mut k = 0;
         while t < secs { let g = gap(k); b.note(g, cap); t += g; k += 1; }
     }
+    #[test]
+    fn a_coarse_timer_at_sixty_is_on_time_and_a_pause_is_not_lateness() {
+        // 60 fps on a coarse timer: now and then woken late, a 23 ms gap (under the 24.7 ms that counts as late)
+        let mut b = Beat::default();
+        run(&mut b, 60, 30.0, |k| if k % 3 == 0 { 0.023 } else { 0.0137 });
+        assert_eq!(b.rate(60), 60, "a timer's jitter is not a missed beat");
+        // missed refreshes (33 ms) half the time: down
+        let mut c = Beat::default();
+        run(&mut c, 60, 5.0, |k| if k % 2 == 0 { 0.033 } else { 0.0167 });
+        assert_eq!(c.rate(60), 30);
+        // one long pause among steady frames (presented() drops it; note() is fed what it keeps)
+        let mut d = Beat::default();
+        for k in 0..400 { let g = if k == 200 { 3.0 } else { 1.0 / 30.0 }; if g <= LONG_GAP { d.note(g, 30); } }
+        assert_eq!(d.rate(30), 30);
+    }
+
     #[test]
     fn a_steady_machine_keeps_its_cap() {
         let mut b = Beat::default();
