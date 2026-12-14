@@ -139,10 +139,10 @@ impl GiftBox {
             let p = Part::from(part);
             fan(geo, aspect, pts, col(shop.ink(p, rolled), k));
             if let Some(f) = shop.get(p).filter(|f| f.cloth.spec.weave != crate::fabric::Weave::Plain) {
-                for l in &f.cloth.layers {
+                for l in &f.cloth.passes() {
                     let uvs: Vec<[f32; 2]> = local.iter().map(|q| crate::fabric::Cloth::uv(l, q.scale(WRAP_FINE))).collect();
-                    let c = col([l.ink[0], l.ink[1], l.ink[2]], k);
-                    crate::puppet::fan_uv(geo, aspect, pts, &uvs, [c[0], c[1], c[2], l.ink[3]], l.code);
+                    let (g, a) = l.inks(|c| { let c = col(c, k); [c[0], c[1], c[2]] }, 1.0);
+                    crate::puppet::fan_uv_g(geo, aspect, pts, &uvs, g, a, l.code);
                 }
             }
             crate::puppet::finish_fx(geo, aspect, pts, local, shop.get(p), None, k, &col); // (its cells in world units: no WRAP_FINE)

@@ -596,10 +596,10 @@ impl Puppet {
                     // the weave: each pass over the same outline, uv in the card's own frame
                     if grow == 0.0 {
                         if let Some(cl) = cloth {
-                            for l in &cl.layers {
+                            for l in &cl.passes() {
                                 let uvs: Vec<[f32; 2]> = outline.iter().map(|q| Cloth::uv(l, *q)).collect();
-                                let alt = [l.ink[0] * shade, l.ink[1] * shade, l.ink[2] * shade, l.ink[3] * self.fade];
-                                fan_uv(geo, aspect, &pts, &uvs, alt, l.code);
+                                let (g, a) = l.inks(|c| c.map(|x| x * shade), self.fade);
+                                fan_uv_g(geo, aspect, &pts, &uvs, g, a, l.code);
                             }
                         }
                     }
@@ -784,9 +784,10 @@ impl Puppet {
                 let sh = if g > 0.0 { 1.0 } else { shade };
                 fan(geo, aspect, &pts, [rgb[0] * sh, rgb[1] * sh, rgb[2] * sh, self.fade]);
                 if let (0.0, Some(cl)) = (g, cloth) {
-                    for l in &cl.layers {
+                    for l in &cl.passes() {
                         let uvs: Vec<[f32; 2]> = ring.iter().map(|q| Cloth::uv(l, *q)).collect();
-                        fan_uv(geo, aspect, &pts, &uvs, [l.ink[0] * shade, l.ink[1] * shade, l.ink[2] * shade, l.ink[3] * self.fade], l.code);
+                        let (g, a) = l.inks(|c| c.map(|x| x * shade), self.fade);
+                        fan_uv_g(geo, aspect, &pts, &uvs, g, a, l.code);
                     }
                 }
             }
@@ -821,9 +822,10 @@ impl Puppet {
                 let sh = if grow > 0.0 { 1.0 } else { shade };
                 fan(geo, aspect, &pts, [rgb[0] * sh, rgb[1] * sh, rgb[2] * sh, self.fade]);
                 if grow == 0.0 {
-                    for l in &g.cloth.layers {
+                    for l in &g.cloth.passes() {
                         let uvs: Vec<[f32; 2]> = out.iter().map(|q| Cloth::uv(l, Vec2::new(q.y, q.x))).collect(); // the weave runs along the band
-                        fan_uv(geo, aspect, &pts, &uvs, [l.ink[0] * shade, l.ink[1] * shade, l.ink[2] * shade, l.ink[3] * self.fade], l.code);
+                        let (gr, a) = l.inks(|c| c.map(|x| x * shade), self.fade);
+                        fan_uv_g(geo, aspect, &pts, &uvs, gr, a, l.code);
                     }
                 }
             }
@@ -912,9 +914,10 @@ impl Puppet {
                 let sh = if grow > 0.0 { 1.0 } else { shade * if flat > 0.5 { 0.85 } else { 1.0 } };
                 fan(geo, aspect, &pts, [rgb[0] * sh, rgb[1] * sh, rgb[2] * sh, self.fade]);
                 if grow == 0.0 {
-                    for l in &cloth.layers {
+                    for l in &cloth.passes() {
                         let uvs: Vec<[f32; 2]> = ring.iter().map(|q| Cloth::uv(l, *q)).collect();
-                        fan_uv(geo, aspect, &pts, &uvs, [l.ink[0] * sh, l.ink[1] * sh, l.ink[2] * sh, l.ink[3] * self.fade], l.code);
+                        let (g, a) = l.inks(|c| c.map(|x| x * sh), self.fade);
+                        fan_uv_g(geo, aspect, &pts, &uvs, g, a, l.code);
                     }
                 }
             }
@@ -977,9 +980,10 @@ impl Puppet {
             let uvf: Vec<Vec2> = frame.iter().copied().chain(frame.iter().rev().map(|q| Vec2::new(-q.x, q.y))).collect();
             band(geo, aspect, &ring, [rgb[0] * if grow > 0.0 { 1.0 } else { shade }, rgb[1] * if grow > 0.0 { 1.0 } else { shade }, rgb[2] * if grow > 0.0 { 1.0 } else { shade }, self.fade]);
             if let (0.0, Some(cl)) = (grow, cloth.as_ref()) {
-                for l in &cl.layers {
+                for l in &cl.passes() {
                     let uvs: Vec<[f32; 2]> = uvf.iter().map(|q| Cloth::uv(l, *q)).collect();
-                    band_uv(geo, aspect, &ring, &uvs, [l.ink[0] * shade, l.ink[1] * shade, l.ink[2] * shade, l.ink[3] * self.fade], l.code);
+                    let (g, a) = l.inks(|c| c.map(|x| x * shade), self.fade);
+                    band_uv_g(geo, aspect, &ring, &uvs, g, a, l.code);
                 }
             }
         }
@@ -1024,9 +1028,10 @@ impl Puppet {
                 let frame: Vec<Vec2> = uv_l.iter().copied().chain(uv_r.iter().rev().copied()).collect();
                 band(geo, aspect, &ring, [rgb[0] * 0.92, rgb[1] * 0.92, rgb[2] * 0.92, self.fade]);
                 if grow == 0.0 {
-                    for l in &g.cloth.layers {
+                    for l in &g.cloth.passes() {
                         let uvs: Vec<[f32; 2]> = frame.iter().map(|q| Cloth::uv(l, *q)).collect();
-                        band_uv(geo, aspect, &ring, &uvs, [l.ink[0] * 0.92, l.ink[1] * 0.92, l.ink[2] * 0.92, l.ink[3] * self.fade], l.code);
+                        let (gr, a) = l.inks(|c| c.map(|x| x * 0.92), self.fade);
+                        band_uv_g(geo, aspect, &ring, &uvs, gr, a, l.code);
                     }
                 }
             }
@@ -1136,12 +1141,15 @@ pub(crate) fn band(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, ring: &
 /// its pattern coordinates; the ground is the ink made transparent, so only
 /// the pattern shows.
 pub(crate) fn fan_uv(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, ring: &[Vec2], uvs: &[[f32; 2]], ink: [f32; 4], code: u32) {
+    fan_uv_g(geo, aspect, ring, uvs, [ink[0], ink[1], ink[2], 0.0], ink, code);
+}
+/// fan_uv with its own ground (a woven cloth's carries the light: fabric::Layer::inks).
+pub(crate) fn fan_uv_g(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, ring: &[Vec2], uvs: &[[f32; 2]], ground: [f32; 4], ink: [f32; 4], code: u32) {
     if ring.len() < 3 { return; }
     let n = ring.len() as f32;
     let c = ring.iter().fold(Vec2::new(0.0, 0.0), |s, p| s.add(*p)).scale(1.0 / n);
     let cu = uvs.iter().fold([0.0f32; 2], |s, u| [s[0] + u[0], s[1] + u[1]]);
     let cu = [cu[0] / n, cu[1] / n];
-    let ground = [ink[0], ink[1], ink[2], 0.0];
     let base = geo.vertices.len() as u32;
     geo.vertices.push(GpuVertex::patterned([c.x / aspect, c.y], ground, ink, cu, code));
     for (p, u) in ring.iter().zip(uvs) { geo.vertices.push(GpuVertex::patterned([p.x / aspect, p.y], ground, ink, *u, code)); }
@@ -1185,9 +1193,12 @@ pub(crate) fn finish_fx(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, ri
 
 /// A patterned pass over a band (see `band`).
 pub(crate) fn band_uv(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, ring: &[Vec2], uvs: &[[f32; 2]], ink: [f32; 4], code: u32) {
+    band_uv_g(geo, aspect, ring, uvs, [ink[0], ink[1], ink[2], 0.0], ink, code);
+}
+/// band_uv with its own ground (fabric::Layer::inks).
+pub(crate) fn band_uv_g(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, ring: &[Vec2], uvs: &[[f32; 2]], ground: [f32; 4], ink: [f32; 4], code: u32) {
     let n = ring.len() / 2;
     if n < 2 { return; }
-    let ground = [ink[0], ink[1], ink[2], 0.0];
     let base = geo.vertices.len() as u32;
     for (p, u) in ring.iter().zip(uvs) { geo.vertices.push(GpuVertex::patterned([p.x / aspect, p.y], ground, ink, *u, code)); }
     let m = ring.len() as u32;

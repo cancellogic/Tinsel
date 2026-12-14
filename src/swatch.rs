@@ -87,9 +87,10 @@ pub fn draw(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, c: Vec2, h: Ve
                 c.add(Vec2::new(sq(sy) * u, sq(sx) * u))
             }).collect();
             crate::penguin::fan(geo, aspect, &ring, [cl.base[0], cl.base[1], cl.base[2], 1.0]);
-            for l in &cl.layers {
+            for l in &cl.passes() {
                 let uvs: Vec<[f32; 2]> = ring.iter().map(|p| Cloth::uv(l, p.sub(c).scale(SPAN / u))).collect();
-                crate::puppet::fan_uv(geo, aspect, &ring, &uvs, l.ink, l.code);
+                let (g, a) = l.inks(|c| c, 1.0);
+                crate::puppet::fan_uv_g(geo, aspect, &ring, &uvs, g, a, l.code);
             }
         }
         Swatch::Band(t) => {

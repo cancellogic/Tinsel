@@ -141,11 +141,11 @@ impl Barrel {
             let b = self.cloth.base;
             poly(geo, aspect, &q, [(b[0] * sh).min(0.61), (b[1] * sh).min(0.61), (b[2] * sh).min(0.61), 1.0]);
             // the weave: u round the barrel, v up it (in world units)
-            for l in &self.cloth.layers {
+            for l in &self.cloth.passes() {
                 let uv = |a: f32, y: f32| crate::fabric::Cloth::uv(l, Vec2::new(a * R, y));
                 let uvs = [uv(a0, 0.0), uv(a1, 0.0), uv(a1, H), uv(a0, H)];
-                let ink = [l.ink[0] * sh, l.ink[1] * sh, l.ink[2] * sh, l.ink[3]];
-                quad_uv(geo, aspect, &q, &uvs, ink, l.code);
+                let (g, ink) = l.inks(|c| c.map(|x| x * sh), 1.0);
+                quad_uv(geo, aspect, &q, &uvs, g, ink, l.code);
             }
             // the edges again, over the weave
             let dark = (1.0 - sh).max(0.0) * 0.7;
@@ -282,9 +282,8 @@ fn poly(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, ring: &[Vec2], col
     for k in 0..n { geo.indices.extend_from_slice(&[base, base + 1 + k, base + 1 + (k + 1) % n]); }
 }
 
-fn quad_uv(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, q: &[Vec2], uvs: &[[f32; 2]; 4], ink: [f32; 4], code: u32) {
+fn quad_uv(geo: &mut VertexBuffers<GpuVertex, u32>, aspect: f32, q: &[Vec2], uvs: &[[f32; 2]; 4], ground: [f32; 4], ink: [f32; 4], code: u32) { // ground: fabric::Layer::inks
     let base = geo.vertices.len() as u32;
-    let ground = [ink[0], ink[1], ink[2], 0.0];
     for (p, uv) in q.iter().zip(uvs) { geo.vertices.push(GpuVertex::patterned([p.x / aspect, p.y], ground, ink, *uv, code)); }
     geo.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }

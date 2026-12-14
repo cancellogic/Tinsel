@@ -18,7 +18,7 @@ use crate::ground::{far_snow, haze};
 use crate::sim::{Rng, Vec2};
 use crate::fabric::Cloth;
 use crate::livery::{pack_fx, part_tag, PaintShop, Part, PenguinPart};
-use crate::puppet::{band, band_uv, fan_uv};
+use crate::puppet::band;
 use crate::wear::{plans, Garment, Kind, Owner, Place, Tails, Worn};
 use std::f32::consts::{PI, TAU};
 
@@ -603,10 +603,10 @@ impl Penguin {
                 let col = if grow > 0.0 { [INK[0], INK[1], INK[2], self.fade] } else { k.col(rgb, 0.92) };
                 band(k.geo, k.aspect, &ring, col);
                 if grow == 0.0 {
-                    for l in &gm.cloth.layers {
+                    for l in &gm.cloth.passes() {
                         let uvs: Vec<[f32; 2]> = frame.iter().map(|q| Cloth::uv(l, *q)).collect();
-                        let ink = k.col([l.ink[0], l.ink[1], l.ink[2]], 0.92);
-                        band_uv(k.geo, k.aspect, &ring, &uvs, [ink[0], ink[1], ink[2], l.ink[3] * self.fade], l.code);
+                        let (g, a) = l.inks(|c| { let c = k.col(c, 0.92); [c[0], c[1], c[2]] }, self.fade);
+                        crate::puppet::band_uv_g(k.geo, k.aspect, &ring, &uvs, g, a, l.code);
                     }
                 }
             }
@@ -717,10 +717,10 @@ impl Kit<'_> {
     }
     pub(crate) fn cloth(&mut self, local: &[Vec2], cloth: &Cloth, k: f32) {
         let pts: Vec<Vec2> = local.iter().map(|p| self.to(*p)).collect();
-        for l in &cloth.layers {
+        for l in &cloth.passes() {
             let uvs: Vec<[f32; 2]> = local.iter().map(|q| Cloth::uv(l, q.scale(self.h))).collect();
-            let ink = self.col([l.ink[0], l.ink[1], l.ink[2]], k);
-            fan_uv(self.geo, self.aspect, &pts, &uvs, [ink[0], ink[1], ink[2], l.ink[3] * self.fade], l.code);
+            let (g, a) = l.inks(|c| { let c = self.col(c, k); [c[0], c[1], c[2]] }, self.fade);
+            crate::puppet::fan_uv_g(self.geo, self.aspect, &pts, &uvs, g, a, l.code);
         }
     }
     pub(crate) fn oval(&mut self, c: Vec2, rx: f32, ry: f32, rot: f32, rgb: [f32; 3], k: f32) {

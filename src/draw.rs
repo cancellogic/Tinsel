@@ -32,6 +32,7 @@ pub mod pattern {
     pub const FX_ICE: u32 = 12;
     pub const FX_IRID: u32 = 13; // (stained glass's old place)
     pub const FX_CANDY: u32 = 14;
+    pub const CLOTH: u32 = 15;   // a cloth's passes woven into one (mill.rs): the row in the width byte; `color` the light (h rgb, m), `alt` alpha the fade
     pub const ACROSS_U: u32 = 0; // stripe directions
     pub const ACROSS_V: u32 = 1;
     pub const TWILL: u32 = 2;

@@ -58,6 +58,25 @@ pub fn red_green_swap(c: [f32; 3]) -> [f32; 3] {
 #[derive(Clone, Copy, Debug)]
 pub struct Layer { pub code: u32, pub ink: [f32; 4], pub period: f32, pub offset: [f32; 2], pub rot: [f32; 2] } // rot: the cloth's turn (cos, sin)
 
+impl Layer {
+    // roadmap: the ground and ink a pass is drawn with, through the caller's
+    // light `f` (every caller's is affine: the colour times a shade, plus
+    // some haze). A layer of its own: f of its ink, clear ground, its alpha
+    // times `fade`. A woven cloth (pattern::CLOTH): the light itself, as h =
+    // f(black) and m = f(white) - h, in the ground (floats), the fade in the
+    // ink's alpha; the shader lights each band (mill::weave).
+    /// (ground, ink) for drawing this pass.
+    pub fn inks(&self, f: impl Fn([f32; 3]) -> [f32; 3], fade: f32) -> ([f32; 4], [f32; 4]) {
+        if self.code & 31 == pattern::CLOTH {
+            let (h, one) = (f([0.0; 3]), f([1.0; 3]));
+            ([h[0], h[1], h[2], one[0] - h[0]], [1.0, 1.0, 1.0, fade])
+        } else {
+            let c = f([self.ink[0], self.ink[1], self.ink[2]]);
+            ([c[0], c[1], c[2], 0.0], [c[0], c[1], c[2], self.ink[3] * fade])
+        }
+    }
+}
+
 /// The kinds of weave the designer's dial offers (a tartan is one of the
 /// Christmas setts: its bands' geometry; the colours are anyone's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,7 +175,7 @@ impl Spec {
 
 /// A weave: a base colour and the passes laid over it.
 #[derive(Clone, Debug)]
-pub struct Cloth { pub base: [f32; 3], pub layers: Vec<Layer>, pub name: &'static str, pub colors: Vec<[f32; 3]>, pub spec: Spec } // colors: what it's dyed with, for coordinating
+pub struct Cloth { pub base: [f32; 3], pub layers: Vec<Layer>, pub name: &'static str, pub colors: Vec<[f32; 3]>, pub spec: Spec, pub mill_key: u64 } // colors: what it's dyed with, for coordinating; mill_key: its passes' hash (mill.rs)
 
 fn ink(c: [f32; 3], a: f32) -> [f32; 4] { [c[0], c[1], c[2], a] }
 
@@ -216,7 +235,21 @@ impl Cloth {
             }
         };
         if !matches!(spec.weave, Weave::Plain | Weave::Tartan(_)) { colors.push(spec.inks[1]); }
-        Cloth { base, layers, name: spec.weave.name(), colors, spec }
+        let mill_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for l in &layers { (l.code, l.ink.map(f32::to_bits), l.period.to_bits(), l.offset.map(f32::to_bits)).hash(&mut h); }
+            h.finish()
+        };
+        Cloth { base, layers, name: spec.weave.name(), colors, spec, mill_key }
+    }
+
+    /// The passes to draw: one, woven by the mill (pattern::CLOTH), where it can; else the layers as they are.
+    pub fn passes(&self) -> Vec<Layer> {
+        match crate::mill::row(self.mill_key, &self.layers) {
+            Some(r) => vec![Layer { code: pattern::CLOTH | ((r as u32) << 8), ink: [1.0; 4], period: self.layers[0].period, offset: [0.0; 2], rot: self.layers[0].rot }],
+            None => self.layers.clone(),
+        }
     }
 
     pub fn plain(base: [f32; 3]) -> Cloth { Cloth::from_spec(Spec::new(Weave::Plain, &[base])) }

@@ -25,6 +25,10 @@ fn band(x: f32, w: f32, px: f32) -> f32 {
 fn shade(color: [f32; 4], alt: u32, uv: [f32; 2], pat: u32, px: [f32; 2], clip: [f32; 2], t: f32) -> [f32; 4] {
     let id = crate::draw::role::id(pat);
     if id == pattern::FLAT { return color; }
+    if id == pattern::CLOTH { // (gpu.rs's cloth, in step)
+        let fade = ((alt >> 24) & 0xFF) as f32 / 255.0;
+        return crate::mill::weave(&crate::mill::read_row(((pat >> 8) & 0xFF) as usize), uv, [px[0].max(1e-5), px[1].max(1e-5)], [color[0], color[1], color[2]], color[3], fade);
+    }
     let px = [px[0].max(1e-5), px[1].max(1e-5)];
     let mut w = ((pat >> 8) & 0xFF) as f32 / 255.0;
     if w <= 0.0 { w = 0.5; }

@@ -50,6 +50,7 @@ mod sim;     // Rng and Vec2
 mod strings; // the marionette strings: faint, aurora-shimmered; elves, animals and the aurora's own
 mod swatch;  // the designer's swatch book: fabrics kept to put on any elf (a file beside the cast)
 mod awake;   // a hand-launched screen idle keeps the display on for a while (a Mac, Linux)
+mod mill;    // a cloth's passes woven into one: the table the shader reads
 mod beat;    // the beat keeper: a steady slower rate when the cap can't be kept
 mod pace;    // TINSEL_PACE: how evenly frames reach the screen (pace_log.txt)
 mod tattle;  // /s: the screens log, %APPDATA%\tinsel\screens_log.txt
@@ -413,6 +414,7 @@ impl App {
         }
         let real_dt = self.last.elapsed().as_secs_f32();
         self.last = Instant::now();
+        mill::tick(); // a new frame: the mill may hand on rows no cloth has asked for since
         // the Space picker holds the scene still (and the tour with it), so a waddling penguin can be clicked
         let picking = self.keybox.as_ref().is_some_and(|k| k.picking);
         let real_dt = if picking { 0.0 } else { real_dt };

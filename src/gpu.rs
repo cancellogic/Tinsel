@@ -93,6 +93,8 @@ struct Look { mode: f32, time: f32, aspect: f32, strength: f32, bright: f32, p0:
 // the hardware's linear blend gives the eased curve (draw::vnoise, in step)
 @group(0) @binding(1) var noise_tex: texture_2d<f32>;
 @group(0) @binding(2) var noise_samp: sampler;
+// the mill's table (mill.rs): a row per woven cloth, ROW_VEC4 (21) vec4s: [bands, 0, 0, 0], then each band's ink and (scale, offset u, offset v, 2 dir + width)
+@group(0) @binding(3) var<storage, read> mill: array<vec4<f32>>;
 fn lattice(x: i32, y: i32) -> f32 { return textureLoad(noise_tex, vec2<i32>(x & 255, y & 255), 0).r; }
 fn vnoise(p: vec2<f32>) -> f32 {
     let i = floor(p);
@@ -313,12 +315,44 @@ fn fs_lighten(in: VsOut) -> @location(0) vec4<f32> {
     return grade(vec4<f32>(c.rgb * clamp(c.a, 0.0, 1.0), c.a), in.pattern);
 }
 
+// mill::weave, in step: a woven cloth's bands composited in one pass, as its layers would be
+fn cloth(in: VsOut, px0: vec2<f32>) -> vec4<f32> {
+    let at = ((in.pattern >> 8u) & 255u) * 21u;
+    let n = min(u32(mill[at].x), 10u);
+    let h = in.color.rgb;
+    let m = in.color.a;
+    let fade = unpack4x8unorm(in.alt).a;
+    var acc = vec3<f32>(0.0, 0.0, 0.0);
+    var keep = 1.0;
+    for (var i = 0u; i < n; i = i + 1u) {
+        let ink = mill[at + 1u + 2u * i];
+        let g = mill[at + 2u + 2u * i];
+        let uv = in.uv * g.x + g.yz;
+        let px = px0 * g.x;
+        let dir = floor(g.w * 0.5);
+        let w = g.w - 2.0 * dir;
+        var k = band(uv.x, w, px.x);
+        var mean = w;
+        if (dir == 1.0) { k = band(uv.y, w, px.y); }
+        else if (dir == 2.0) { k = band(uv.x + uv.y, w, px.x + px.y); }
+        else if (dir == 3.0) { k = max(band(uv.x, w, px.x), band(uv.y, w, px.y)); mean = 1.0 - (1.0 - w) * (1.0 - w); }
+        let fine = smoothstep(0.25, 0.6, max(px.x, px.y));
+        let a = ink.a * fade * mix(k, mean, fine);
+        acc = acc * (1.0 - a) + (ink.rgb * m + h) * a;
+        keep = keep * (1.0 - a);
+    }
+    let cover = 1.0 - keep;
+    if (cover <= 1e-6) { return vec4<f32>(h, 0.0); }
+    return vec4<f32>(acc / cover, cover);
+}
+
 fn paint(in: VsOut) -> vec4<f32> {
     let px = max(fwidth(in.uv), vec2<f32>(1e-5, 1e-5));
     let id = in.pattern & 31u; // bits 5..=7: the bulb's role (grade)
     if (id == 0u) {
         return shine(in.color, in);
     }
+    if (id == 15u) { return cloth(in, px); } // draw::pattern::CLOTH
     var w = f32((in.pattern >> 8u) & 255u) / 255.0;
     if (w <= 0.0) { w = 0.5; }
     let dir = (in.pattern >> 16u) & 255u;
@@ -393,6 +427,8 @@ pub struct Gpu {
     pipeline: wgpu::RenderPipeline,
     lighten: wgpu::RenderPipeline, // the aurora's stretch: the lighten blend
     look_buf: wgpu::Buffer,           // the shader's `look`: mode, clock, aspect (draw::shine)
+    mill_buf: wgpu::Buffer,           // the mill's table (mill.rs), uploaded when its version moves on
+    mill_seen: u64,
     look_group: wgpu::BindGroup,
     /// The look to draw the next frame in: [mode (draw::look), clock (s), aspect, strength].
     pub look: [f32; 8],
@@ -558,6 +594,12 @@ impl Gpu {
             ..Default::default()
         });
         // the look: one small uniform for the fragment shader, rewritten each frame
+        let mill_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mill"),
+            size: (crate::mill::ROWS * crate::mill::ROW_VEC4 * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let look_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("look"),
             size: 32,
@@ -581,6 +623,11 @@ impl Gpu {
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
+            }, wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
             }],
         });
         let look_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -588,7 +635,8 @@ impl Gpu {
             layout: &look_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: look_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&noise_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&noise_samp) }],
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&noise_samp) },
+                wgpu::BindGroupEntry { binding: 3, resource: mill_buf.as_entire_binding() }],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("layout"),
@@ -626,7 +674,7 @@ impl Gpu {
                 None => (d, DRILL_EVERY, 0),
             })
         } else { None };
-        Some(Self { lost, adapter_kind, adapter_line, rest: 0.0, rest_until: None, instance, window: window.clone(), surface, drill, device, queue, config, pipeline, lighten, look_buf, look_group, look: [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], samples, can, layout, shader, msaa })
+        Some(Self { lost, adapter_kind, adapter_line, rest: 0.0, rest_until: None, instance, window: window.clone(), surface, drill, device, queue, config, pipeline, lighten, look_buf, mill_buf, mill_seen: 0, look_group, look: [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], samples, can, layout, shader, msaa })
     }
 
     /// Where a first run starts on the safety net's ladder, for this machine's graphics.
@@ -736,6 +784,10 @@ impl Gpu {
         self.rest_until = None;
         let view = frame.texture.create_view(&Default::default());
         self.queue.write_buffer(&self.look_buf, 0, bytemuck::cast_slice(&self.look));
+        if let Some((v, table)) = crate::mill::newer(self.mill_seen) {
+            self.queue.write_buffer(&self.mill_buf, 0, bytemuck::cast_slice(&table));
+            self.mill_seen = v;
+        }
         let mut enc = self.device.create_command_encoder(&Default::default());
         let vbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("vbuf"),
